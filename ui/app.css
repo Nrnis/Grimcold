@@ -591,6 +591,17 @@ code { font: 12px Consolas, monospace; background: #0e0f12; padding: 1px 4px; bo
 .mp-hidden { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: -2px 0 10px; font-size: 12px; color: var(--warn); }
 .map-box { position: absolute; border: 1px solid #ffa43c; background: rgba(255, 164, 60, .12); pointer-events: none; z-index: 5; }
 
+/* the creator's part editor (partedit.js): its menu (as the Language menu) and its dialog */
+.lang-menu.edit-menu button { padding-left: 12px; }
+.edit-card { position: relative; width: 520px; max-height: calc(100vh - 60px); display: flex; flex-direction: column; }
+.edit-card .ed-err { align-self: center; margin-right: 10px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #ff5a4a; font-size: 12px; }
+.edit-body { display: grid; gap: 7px; padding: 0 18px 12px; overflow-y: auto; }
+.edit-body .ef { display: grid; grid-template-columns: 130px 1fr 44px; align-items: center; gap: 8px; }
+.edit-body .ef[hidden] { display: none; }
+.edit-body .ef input, .edit-body .ef select { width: 100%; box-sizing: border-box; }
+.edit-body .ef small { color: var(--faint); }
+.edit-body .ed-stats { display: grid; gap: 7px; padding-top: 9px; border-top: 1px solid var(--line); }
+.edit-body .ed-path { font-size: 11.5px; color: var(--faint); word-break: break-all; padding-bottom: 2px; }
 /* the Language button (beside Bug report) and its menu: the interface's language, the Chinese part names */
 .mainmode .lang-btn { display: inline-flex; align-items: center; gap: 6px; min-width: 0; } /* (as wide as its words: not a whole tab) */
 .lang-globe { width: 15px; height: 15px; flex: none; opacity: .85; }

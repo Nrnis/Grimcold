@@ -23,6 +23,7 @@ import { loadSkin, initRanges } from './skin.js';
 import { initTooltips, initSelects, ask } from './gameui.js';
 import { ShaderWarmup } from './warmup.js';
 import { PaintPicker, paintCatalog, normPaint, paintForFile, paintLabel, thumbOf } from './paints.js';
+import { loadEdits, initPartEditor } from './partedit.js';
 // (i18n: the interface's translations. t is imported as tr, so a local `t` (a timer, a count) in this
 // file keeps meaning what it did)
 import { t as tr, tLines as trLines, tKey, applyStatic, sourceText, setLang, pickLang, getLang, LANG_NAMES } from './i18n.js';
@@ -470,19 +471,34 @@ function renderCats() {
 // ---- part names: the in-game names from names.json, or the user's own ----
 // builtin: model path -> { name, confidence }; folders: titles of folders that hold several different
 // parts; mains: the model a folder opens with when the file-name rule would pick an outdated one.
-const names = { builtin: {}, user: {}, folders: {}, mains: {}, zh: null, gen: 0 };
+// (game, gameFolders: names.json's own; builtin, folders: with the creator's fixes over them, edits.json)
+const names = { builtin: {}, user: {}, folders: {}, mains: {}, game: {}, gameFolders: {}, zh: null, gen: 0 };
+let edits = { about: '', parts: {}, folders: {} }; // the creator's fixes (ui\edits.json, ships with the app: partedit.js)
 async function loadNames() {
   let doc = {};
   try { doc = await (await fetch('names.json', { cache: 'no-store' })).json(); } catch { /* no names */ }
-  names.builtin = doc.parts || {};
-  names.folders = doc.folders || {};
+  names.game = doc.parts || {};
+  names.gameFolders = doc.folders || {};
   names.mains = doc.mains || {};
+  edits = await loadEdits();
+  applyNameEdits();
   await loadZhNames();
   await loadPaintZh();
   await loadMapZh();
   await loadModesZh();
   names.user = { ...(state.settings.partNames || {}) };
   names.gen++;
+}
+// The creator's fixed names and folder titles over the game's (the stats take theirs: PartStats.applyEdits).
+// (an empty one takes the game's away: shown by its file name, or a folder's title made from its parts)
+function applyNameEdits() {
+  names.builtin = { ...names.game };
+  for (const [p, e] of Object.entries(edits.parts)) {
+    if (e.name === '') delete names.builtin[p];
+    else if (e.name) names.builtin[p] = { ...names.game[p], name: e.name, confidence: 'creator' };
+  }
+  names.folders = { ...names.gameFolders };
+  for (const [d, t] of Object.entries(edits.folders)) { if (t) names.folders[d] = t; else delete names.folders[d]; }
 }
 // Chinese part names: an optional layer over the English ones (names.zh.json, a plain file in ui\:
 // edit it, click the button in the top bar, and the new names are there: no rebuild, no restart).
@@ -603,6 +619,40 @@ function setPartName(path, name) {
   rebuildRows();
   if (state.info?.path === path) renderInspector();
   renderBuildPanel();
+}
+
+// The creator's part editor (partedit.js): right-click a part in the list, Edit…; saved to ui\edits.json.
+function startPartEditor() {
+  initPartEditor({
+    list: $('list'),
+    row: (el) => state.rows[+el.dataset.i],
+    edits: () => edits,
+    gameName: (path) => names.game[path]?.name || '',
+    gameItem: (path) => partStats.gameItem(path),
+    label: (path) => nameOrFile(path),
+    folder: (dir) => names.folders[dir] || '',
+    gameFolder: (dir) => names.gameFolders[dir] || '',
+    types: () => [...new Set(Object.values(partStats.base.items).map((i) => i.type).filter(Boolean))].sort(),
+    status,
+    save: async (doc) => {
+      await call('saveEdits', { text: JSON.stringify(doc, null, 1) + '\n' });
+      const before = edits.parts;
+      edits = doc;
+      applyNameEdits();
+      partStats.applyEdits(edits.parts);
+      // (a name of the creator's own in the settings over a name fixed in this save would hide the fix: it goes)
+      const own = Object.keys(doc.parts).filter((p) => 'name' in doc.parts[p] && doc.parts[p].name !== before[p]?.name && names.user[p]);
+      for (const p of own) delete names.user[p];
+      if (own.length) call('setSettings', { partNames: names.user }).catch(() => {});
+      for (const f of state.folders.values()) f.sub = undefined; // (an edited type or kind moves the part to its kind)
+      state.subCounts = null;
+      names.gen++;
+      rebuildRows();
+      renderGarage();
+      if (state.info) renderInspector();
+      renderBuildPanel();
+    },
+  });
 }
 
 // The Chinese part names on or off (the Language menu, when ui\\names.zh.json is there). Kept in the settings.
@@ -1720,7 +1770,7 @@ function renderInspector() {
   const zh = wantZh() && zhName(info.path);
   $('mName').title = names.user[info.path] ? tr('Your name for this part')
     : zh ? tr('Chinese name (from ui\\names.zh.json)')
-    : b ? tr('In-game name') + (b.confidence && b.confidence !== 'high' ? tr(' (best match, not fully certain)') : '')
+    : b ? tr('In-game name') + (b.confidence && b.confidence !== 'high' && b.confidence !== 'creator' ? tr(' (best match, not fully certain)') : '')
     : tr('File name (no in-game name known yet: ✎ to name it)');
   $('mFile').hidden = !nm;
   // (shown with what the game puts on its nodes: say so, and how to see it alone)
@@ -3536,7 +3586,7 @@ document.addEventListener('keyup', (e) => { garageCam.up(e); drive.key(e, false)
 document.addEventListener('keydown', (e) => {
   // (Bug report, Donations, a crash's dialog: the app's keys wait; support.js closes them on Escape. A yes / no
   // question too: Space presses its button, Delete deleted the selected parts behind it)
-  if (document.querySelector('.support-modal:not([hidden]), .xo-ask')) return;
+  if (document.querySelector('.support-modal:not([hidden]), .xo-ask, #editDialog:not([hidden])')) return;
   const k = keyName(e);
   if (e.ctrlKey && k === 'f') { e.preventDefault(); const s = state.view === 'map' ? $('mapSearch') : $('search'); s.focus(); s.select(); return; }
   if (state.view === 'build' && e.ctrlKey && k === 's') { e.preventDefault(); saveBuild({ as: e.shiftKey }); return; } // also from a text box
@@ -3641,8 +3691,11 @@ document.addEventListener('keydown', (e) => {
     if (bootLang !== getLang()) { setLang(bootLang); applyStatic(document.body); }
     syncLangBtn();
     await Promise.all([loadNames(), partStats.load()]);
+    partStats.applyEdits(edits.parts);
     if (partStats.source) $('bStatsSource').textContent = `Part stats: ${partStats.source}.`;
     state.test = init.test;
+    state.creator = !!init.creator;
+    if (state.creator) startPartEditor(); // (the creator's own copy only: a release has no editor)
     initSupport(init, { call, state, viewer, mapView }).catch((e) => console.warn('Bug report could not start:', e)); // (Donations, Bug report, a crash's report)
     setBackground(state.settings.background || 'crossout', false);
     if (state.settings.lighting === 'studio') setLighting('studio', false);

@@ -31,12 +31,12 @@ async function freePort() {
 
 // dataDir: reuse a profile (e.g. to test what survives a restart); otherwise a throwaway one is
 // made and close() deletes it.
-export async function launch({ dataDir = null, size = '1500,940', prefix = 'xo-cdp-' } = {}) {
+export async function launch({ dataDir = null, size = '1500,940', prefix = 'xo-cdp-', args = [] } = {}) {
   const ownDir = !dataDir;
   const dir = dataDir || fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   const port = await freePort();
   // XO_EXE: test another build of the app (it must sit in the project folder, beside ui\)
-  const proc = spawn(path.join(ROOT, process.env.XO_EXE || 'Grimcold.exe'), ['--data-dir', dir, '--debug-port', String(port), '--headless', '--size', size], { stdio: 'ignore' });
+  const proc = spawn(path.join(ROOT, process.env.XO_EXE || 'Grimcold.exe'), ['--data-dir', dir, '--debug-port', String(port), '--headless', '--size', size, ...args], { stdio: 'ignore' });
   let url;
   for (let i = 0; i < 300 && !url; i++) {
     try { url = (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find((t) => t.type === 'page' && t.url.startsWith('https://xo.app/'))?.webSocketDebuggerUrl; } catch { /* not up yet */ }

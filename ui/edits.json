@@ -1,0 +1,5 @@
+{
+ "about": "The creator's fixes over names.json and stats.json, keyed by model file: only what differs from the game's data (a name, a rarity, a kind, a type, stats). 'folders' titles part folders. Made in the app (right-click a part: Edit…) in the creator's own copy; it ships with the app.",
+ "parts": {},
+ "folders": {}
+}

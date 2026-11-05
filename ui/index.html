@@ -587,6 +587,27 @@
 
   <footer id="status"><span id="statusText"></span><span class="spacer"></span><span id="statusRight"></span></footer>
 
+  <!-- the creator's part editor (ui/partedit.js): only in the creator's own copy -->
+  <div id="editMenu" class="lang-menu edit-menu" role="menu" hidden><button role="menuitem" id="editMenuEdit">Edit…</button></div>
+  <div id="editDialog" class="modal" hidden>
+    <div class="modal-card edit-card" role="dialog" aria-modal="true" aria-labelledby="editTitle">
+      <h2 id="editTitle">Edit part</h2>
+      <button class="modal-x" data-close title="Close">×</button>
+      <div class="edit-body">
+        <div class="ed-path" id="edPath"></div>
+        <label class="ef" id="edModelRow"><span>Model</span><select id="edModel"></select><small></small></label>
+        <label class="ef" id="edFolderRow"><span>Card title</span><input id="edFolder" type="text" spellcheck="false"><small></small></label>
+        <label class="ef"><span>Name</span><input id="edName" type="text" spellcheck="false"><small></small></label>
+        <label class="ef"><span>Rarity</span><select id="edRarity"></select><small></small></label>
+        <label class="ef"><span>Kind</span><select id="edKind"></select><small></small></label>
+        <label class="ef"><span>Type</span><input id="edType" type="text" list="edTypes" spellcheck="false"><small></small></label>
+        <datalist id="edTypes"></datalist>
+        <div class="ed-stats" id="edStats"></div>
+      </div>
+      <div class="row"><button class="btn" id="edReset">Reset to the game's</button><span class="spacer"></span><span class="ed-err" id="edErr"></span><button class="btn" data-close>Cancel</button><button class="btn primary" id="edSave">Save</button></div>
+    </div>
+  </div>
+
   <div id="gameDialog" class="modal" hidden>
     <div class="modal-card">
       <h2>Where is Crossout?</h2>

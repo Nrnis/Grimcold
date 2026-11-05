@@ -12,6 +12,7 @@
 //   --headless          window is DWM-cloaked and never activated (test mode)
 //   --pos X,Y  --size W,H   window placement (test mode)
 //   --devtools          open DevTools
+//   --creator           the part editor, as in the creator's own copy (a git checkout has it anyway)
 #include "thirdparty/json.hpp"
 #include "xo/Anim.h"
 #include "xo/Archive.h"
@@ -77,13 +78,16 @@ constexpr UINT WM_APP_RUN = WM_APP + 1;
 struct Options {
     fs::path dataDir, gameDir;
     int debugPort = 0;
-    bool headless = false, devtools = false;
+    bool headless = false, devtools = false, creator = false;
     int x = INT_MIN, y = INT_MIN, w = 0, h = 0;
     bool test() const { return debugPort > 0 || headless; }
 } g_opt;
 
 HWND g_hwnd = nullptr;
 fs::path g_exeDir, g_dataDir;
+// The part editor (right-click a part: Edit…, saved to ui\edits.json, which ships with the app): the
+// creator's own copy only, a git checkout beside the exe (or --creator). A release is a plain folder.
+bool g_creator = false;
 
 std::string toUtf8(std::wstring_view w) {
     if (w.empty())
@@ -2549,6 +2553,7 @@ void replyInit(double id) {
     r.set("version", kVersion);
     r.set("zstd", xo::zstdVersion());
     r.set("test", g_opt.test());
+    r.set("creator", g_creator);
     r.set("game", gameStatus());
     r.set("crashes", rep::crashes()); // (Bug report: crashes since the last start, for its dialog)
     r.set("reports", rep::canSend());
@@ -3431,6 +3436,27 @@ void handleCommand(double id, const std::string &cmd, const ujson::Value &args) 
         reply(id, true, std::move(r));
         return;
     }
+    if (cmd == "saveEdits") { // the creator's fixes of parts' names, rarities and stats: ui\edits.json
+        if (!g_creator) {
+            reply(id, false, {}, "Part editing is only in the creator's own copy");
+            return;
+        }
+        const std::string text = args["text"].str();
+        bool good = text.size() < (8u << 20);
+        try {
+            good = good && ujson::Value::parse(text).isObject();
+        } catch (...) {
+            good = false;
+        }
+        if (!good) {
+            reply(id, false, {}, "Not a list of part edits");
+            return;
+        }
+        std::string err;
+        const bool ok = xo::writeFileBytes(g_exeDir / L"ui" / L"edits.json", text.data(), text.size(), &err);
+        reply(id, ok, ujson::Value(ok), err);
+        return;
+    }
     if (cmd == "autosave") { // the vehicle builder keeps its current build in the data dir
         std::string err;
         const bool ok = writeAutosave(args["text"].str(), &err);
@@ -3973,6 +3999,8 @@ void parseArgs() {
             g_opt.headless = true;
         else if (a == L"--devtools")
             g_opt.devtools = true;
+        else if (a == L"--creator")
+            g_opt.creator = true;
         else if (a == L"--pos")
             swscanf_s(next().c_str(), L"%d,%d", &g_opt.x, &g_opt.y);
         else if (a == L"--size")
@@ -3991,6 +4019,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
     GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
     g_exeDir = fs::path(exe).parent_path();
     std::error_code ec;
+    g_creator = g_opt.creator || (!g_opt.test() && fs::exists(g_exeDir / L".git", ec)); // (a test is never the creator by itself)
     if (!g_opt.dataDir.empty()) {
         g_dataDir = g_opt.dataDir;
     } else {

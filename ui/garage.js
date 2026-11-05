@@ -82,8 +82,12 @@ const signed = (v) => (v > 0 ? '+' : v < 0 ? '−' : '') + fmt(Math.abs(v));
 const pct = (v) => (v > 0 ? '+' : v < 0 ? '−' : '') + (Math.round(Math.abs(v) * 10) / 10) + ' %';
 
 // ---- part stats --------------------------------------------------------------------------------
+// The fields the creator's fixes (ui\edits.json: partedit.js) can set on a part's item.
+export const EDIT_KEYS = ['rarity', 'kind', 'type', 'hp', 'mass', 'cost', 'reload', 'speed', 'tonnage', 'massLimit', 'power', 'enginePower',
+  'tonnageAdd', 'massLimitAdd', 'speedMul', 'powerMul', 'speedLimitMul', 'speedLimit'];
+
 export class PartStats {
-  constructor() { this.items = {}; this.paths = {}; this.source = ''; }
+  constructor() { this.items = {}; this.paths = {}; this.base = { items: {}, paths: {} }; this.source = ''; }
   async load() {
     try {
       const d = await (await fetch('stats.json', { cache: 'no-store' })).json();
@@ -91,8 +95,37 @@ export class PartStats {
       this.paths = d.paths || {};
       this.source = d.source || '';
     } catch { /* no stats: the HUD shows what it can */ }
+    this.base = { items: this.items, paths: this.paths };
     return this;
   }
+  // The creator's fixes over the game's data (edits.json parts: model path -> fields): an edited model
+  // gets an item of its own (the other models of its item keep theirs); stats typed in there are not
+  // the old 2018-19 ones any more.
+  applyEdits(parts = {}) {
+    this.items = { ...this.base.items };
+    this.paths = { ...this.base.paths };
+    for (const [path, e] of Object.entries(parts)) {
+      const own = {};
+      for (const k of EDIT_KEYS) if (e[k] != null && e[k] !== '') own[k] = e[k];
+      if (!Object.keys(own).length) continue;
+      const n = this.base.paths[path], key = `${e.name || n || path}\u2063${path}`, numbers = EDIT_KEYS.slice(3).some((k) => k in own);
+      const item = (this.items[key] = { ...(n ? this.base.items[n] : {}), ...own });
+      if (numbers) item.old = false;
+      if (item.hp == null && item.mass == null) item.noStats = true; // (a rarity or a type alone: still no stats to count)
+      // a wheel's steering version (its own item: the fixes it shares, not its tonnage and power bonuses)
+      const st = n && this.base.items[n].st;
+      if (st && this.base.items[st]) {
+        const shared = Object.fromEntries(Object.entries(own).filter(([k]) => k !== 'tonnageAdd' && k !== 'powerMul'));
+        const stKey = `${e.name || n || path} ST\u2063${path}`;
+        this.items[stKey] = { ...this.base.items[st], ...shared };
+        if (numbers) this.items[stKey].old = false;
+        item.st = stKey;
+      }
+      this.paths[path] = key;
+    }
+  }
+  // The game's item of a model, without the creator's fixes.
+  gameItem(path) { const n = this.base.paths[path]; return n ? { name: n, ...this.base.items[n] } : null; }
   // The item a model is (st: the steering version of a wheel, which uses the same model).
   item(path, st = false) {
     const n = this.paths[path];
@@ -126,7 +159,7 @@ export function vehicleStats(parts, stats) {
   };
   for (const p of parts) {
     const it = stats.item(p.path, p.st);
-    if (!it) {
+    if (!it || it.noStats) {
       v.unknown++;
       if (section(p.path) === 'structure') v.unknownArmour++;
       continue;
@@ -156,15 +189,18 @@ export function vehicleStats(parts, stats) {
   e.used = e.weapons + e.modules;
   e.free = e.supply - e.used;
   v.cabin = cab;
-  v.durability = cab ? cab.hp + v.hpArmour : null;
-  v.massLimit = cab ? cab.massLimit + v.massLimitAdd : null;
-  v.tonnage = cab ? Math.min(v.massLimit, cab.tonnage + v.tonnageAdd) : null;
-  const top = cab ? cab.speed * (1 + v.speedMul / 100) : null;
+  // (a cabin's number not known, as one the creator has not filled in yet: none, not NaN)
+  const has = (k) => !!cab && Number.isFinite(cab[k]);
+  v.durability = cab ? (cab.hp || 0) + v.hpArmour : null;
+  v.massLimit = has('massLimit') ? cab.massLimit + v.massLimitAdd : null;
+  const ton = has('tonnage') ? cab.tonnage + v.tonnageAdd : null;
+  v.tonnage = ton != null && v.massLimit != null ? Math.min(v.massLimit, ton) : ton;
+  const top = has('speed') ? cab.speed * (1 + v.speedMul / 100) : null;
   const cap = v.limits.length ? Math.min(...v.limits) * (1 + v.speedLimitMul / 100) : Infinity;
-  v.speed = cab ? Math.min(top, cap) : null;
-  v.speedCapped = cab ? cap < top : false;
-  v.overloaded = !!cab && v.mass > v.tonnage;
-  v.tooHeavy = !!cab && v.mass > v.massLimit;
+  v.speed = top != null ? Math.min(top, cap) : null;
+  v.speedCapped = top != null && cap < top;
+  v.overloaded = v.tonnage != null && v.mass > v.tonnage;
+  v.tooHeavy = v.massLimit != null && v.mass > v.massLimit;
   return v;
 }
 
@@ -230,14 +266,14 @@ export function partCardHtml(name, path, it, { st = false } = {}) {
   const rows = [];
   const add = (label, value) => rows.push(`<div class="pc-row"><span>${esc(tr(label))}</span><b>${value}</b></div>`);
   if (it) {
-    if (it.kind === 'cabin') {
-      add('Max. cabin speed', `${fmt(it.speed)} <small>km/h</small>`);
-      add('Tonnage', `${fmt(it.tonnage)} <small>kg</small>`);
-      add('Mass limit', `${fmt(it.massLimit)} <small>kg</small>`);
-      add('Adds energy', `${fmt(it.power)} <small>pts</small>`);
+    if (it.kind === 'cabin') { // (each only when known: a part the creator made a cabin may not have them all yet)
+      if (it.speed != null) add('Max. cabin speed', `${fmt(it.speed)} <small>km/h</small>`);
+      if (it.tonnage != null) add('Tonnage', `${fmt(it.tonnage)} <small>kg</small>`);
+      if (it.massLimit != null) add('Mass limit', `${fmt(it.massLimit)} <small>kg</small>`);
+      if (it.power != null) add('Adds energy', `${fmt(it.power)} <small>pts</small>`);
       if (it.enginePower) add('Cabin power', `${fmt(it.enginePower)} <small>hp</small>`);
     }
-    if (it.kind === 'generator') add('Adds energy', `${fmt(it.power)} <small>pts</small>`);
+    if (it.kind === 'generator' && it.power != null) add('Adds energy', `${fmt(it.power)} <small>pts</small>`);
     if (it.cost) add('Uses energy', `${fmt(it.cost)} <small>pts</small>`);
     if (it.reload) add('Reload time', `${it.reload} <small>s</small>`);
     if (it.tonnageAdd) add('Tonnage', `${signed(it.tonnageAdd)} <small>kg</small>`);
@@ -247,10 +283,10 @@ export function partCardHtml(name, path, it, { st = false } = {}) {
     if (it.speedLimitMul) add('Speed limit', pct(it.speedLimitMul));
     if (it.powerMul) add('Cabin power', pct(it.powerMul));
   }
-  const type = it ? typeLabel(it.type) + (st ? tr(' · steering') : '') : '';
-  return `<div class="pc-head r-${esc(it?.rarity || 'none')}">${gi(kindIcon(it, path), 'pc-icon')}<div><div class="pc-name">${esc(name)}</div><div class="pc-type">${esc(type || (it ? '' : tr('No stats for this part yet')))}</div></div></div>
+  const type = it ? typeLabel(it.type) + (st ? tr(' · steering') : '') : '', known = it && !it.noStats;
+  return `<div class="pc-head r-${esc(it?.rarity || 'none')}">${gi(kindIcon(it, path), 'pc-icon')}<div><div class="pc-name">${esc(name)}</div><div class="pc-type">${esc(type || (known ? '' : tr('No stats for this part yet')))}</div></div></div>
     ${rows.length ? `<div class="pc-rows">${rows.join('')}</div>` : ''}
-    ${it ? `<div class="pc-rows pc-base"><div class="pc-row">${gi('health')}<span>${esc(tr('Durability'))}</span><b>${fmt(it.hp || 0)} <small>pts</small></b></div>
+    ${known ? `<div class="pc-rows pc-base"><div class="pc-row">${gi('health')}<span>${esc(tr('Durability'))}</span><b>${fmt(it.hp || 0)} <small>pts</small></b></div>
       <div class="pc-row">${gi('mass')}<span>${esc(tr('Mass'))}</span><b>${fmt(it.mass || 0)} <small>kg</small></b></div></div>` : ''}
     ${it?.old ? `<div class="pc-note">${esc(tr('From the 2018-19 game data: may have changed since'))}</div>` : ''}`;
 }
@@ -311,7 +347,7 @@ export function partTileHtml(p, it, name, { selected = false, loose = false, thu
   let badge = '';
   const e = it?.kind === 'cabin' || it?.kind === 'generator' ? it.power : it?.cost ? -it.cost : 0;
   if (e) badge = `<span class="pl-badge ${e > 0 ? 'pos' : 'neg'}">${e > 0 ? '+' : '−'}${Math.abs(e)}${gi('energy')}</span>`;
-  const tip = [name, it ? typeLabel(it.type) + (p.st ? tr(' · steering') : '') : tr('no stats yet'), it ? `${fmt(it.mass || 0)} kg · ${fmt(it.hp || 0)} pts` : '', loose ? tr('not welded to the vehicle') : ''].filter(Boolean).join('\n');
+  const tip = [name, it ? typeLabel(it.type) + (p.st ? tr(' · steering') : '') : tr('no stats yet'), it && !it.noStats ? `${fmt(it.mass || 0)} kg · ${fmt(it.hp || 0)} pts` : '', loose ? tr('not welded to the vehicle') : ''].filter(Boolean).join('\n');
   return `<button class="pl-tile r-${esc(it?.rarity || 'none')}${selected ? ' sel' : ''}${loose ? ' loose' : ''}" data-id="${p.id}" title="${esc(tip)}">
     ${thumb ? `<img src="${thumb}" alt="">` : gi(kindIcon(it, p.path), 'pl-ph')}
     ${p.st ? gi('steering', 'pl-st') : ''}${badge}</button>`;
