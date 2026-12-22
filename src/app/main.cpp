@@ -2429,6 +2429,69 @@ bool testPath(const ujson::Value &args, const char *key, fs::path &out) {
     return true;
 }
 
+// Crossout's own vehicle files: the chat command /designsave writes the vehicle in the garage to
+// %LOCALAPPDATA%\Targem\Crossout\design\<hex>.design: "LMXX", the XML's size (u32), one zstd frame.
+fs::path designDir() {
+    const fs::path local = localAppData();
+    return local.empty() ? fs::path() : local / L"Targem" / L"Crossout" / L"design";
+}
+
+bool readDesign(const fs::path &p, std::string &xml, std::string &err) {
+    HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        err = "cannot open " + pathUtf8(p);
+        return false;
+    }
+    LARGE_INTEGER sz{};
+    GetFileSizeEx(h, &sz);
+    if (sz.QuadPart < 12 || sz.QuadPart > (16ll << 20)) {
+        CloseHandle(h);
+        err = "not a Crossout design file";
+        return false;
+    }
+    std::string raw(static_cast<size_t>(sz.QuadPart), '\0');
+    DWORD got = 0;
+    ReadFile(h, raw.data(), static_cast<DWORD>(raw.size()), &got, nullptr);
+    CloseHandle(h);
+    raw.resize(got);
+    if (raw.size() < 12 || raw.compare(0, 4, "LMXX") != 0) {
+        err = "not a Crossout design file";
+        return false;
+    }
+    const auto *b = reinterpret_cast<const unsigned char *>(raw.data());
+    const uint32_t size = b[4] | (b[5] << 8) | (b[6] << 16) | (static_cast<uint32_t>(b[7]) << 24);
+    const size_t at = raw.find("\x28\xb5\x2f\xfd", 8);
+    if (size == 0 || size > (64u << 20) || at == std::string::npos || at > 64) {
+        err = "not a Crossout design file";
+        return false;
+    }
+    std::string zerr;
+    if (!xo::zstdLoad(&zerr)) {
+        err = zerr;
+        return false;
+    }
+    xml.assign(size, '\0');
+    if (xo::zstdDecompress(xml.data(), xml.size(), raw.data() + at, raw.size() - at, &zerr) != size) {
+        err = "the design file is damaged" + (zerr.empty() ? std::string() : " (" + zerr + ")");
+        return false;
+    }
+    if (xml.find("<CarDesign") == std::string::npos) {
+        err = "not a Crossout design file";
+        return false;
+    }
+    return true;
+}
+
+double fileTimeMs(const fs::path &p) {
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fa))
+        return 0;
+    ULARGE_INTEGER t{};
+    t.LowPart = fa.ftLastWriteTime.dwLowDateTime;
+    t.HighPart = fa.ftLastWriteTime.dwHighDateTime;
+    return t.QuadPart > 116444736000000000ull ? static_cast<double>((t.QuadPart - 116444736000000000ull) / 10000ull) : 0;
+}
+
 // The game folder is only ever read: no export, extract or save may write into it (loose files
 // there could be picked up by the game or trip the launcher's file check). Returns why `out` is
 // refused, or "" when it is fine. Links and ".." are resolved first; case doesn't matter.
@@ -3433,6 +3496,60 @@ void handleCommand(double id, const std::string &cmd, const ujson::Value &args) 
         ujson::Value r = ujson::Value::object();
         r.set("path", pathUtf8(in));
         r.set("text", text);
+        reply(id, true, std::move(r));
+        return;
+    }
+    if (cmd == "designList") { // the game's saved designs (/designsave), newest first: each one's XML too (a few kB)
+        fs::path dir;
+        if (!testPath(args, "dir", dir))
+            dir = designDir();
+        std::vector<std::pair<double, ujson::Value>> rows;
+        std::error_code ec;
+        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code fe;
+            if (!it->is_regular_file(fe) || _wcsicmp(it->path().extension().c_str(), L".design") != 0)
+                continue;
+            std::string xml, err;
+            ujson::Value o = ujson::Value::object();
+            o.set("path", pathUtf8(it->path()));
+            o.set("name", pathUtf8(it->path().stem()));
+            const double t = fileTimeMs(it->path());
+            o.set("time", t);
+            if (readDesign(it->path(), xml, err))
+                o.set("xml", xml);
+            else
+                o.set("error", err);
+            rows.emplace_back(t, std::move(o));
+        }
+        std::stable_sort(rows.begin(), rows.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+        ujson::Value list = ujson::Value::array();
+        for (auto &r : rows)
+            list.push(std::move(r.second));
+        ujson::Value r = ujson::Value::object();
+        r.set("dir", pathUtf8(dir));
+        r.set("items", std::move(list));
+        reply(id, true, std::move(r));
+        return;
+    }
+    if (cmd == "designRead") { // one .design file: the given one, else picked in a dialog (the game's folder first)
+        fs::path in;
+        if (args["path"].isString() && !args["path"].str().empty())
+            in = pathFromUtf8(args["path"].str());
+        else if (!testPath(args, "file", in) &&
+                 !pickFile(false, L"Open a Crossout design", {{L"Crossout design (/designsave)", L"*.design"}}, designDir(), L"", in)) {
+            reply(id, true, ujson::Value());
+            return;
+        }
+        std::string xml, err;
+        if (!readDesign(in, xml, err)) {
+            reply(id, false, {}, err);
+            return;
+        }
+        ujson::Value r = ujson::Value::object();
+        r.set("path", pathUtf8(in));
+        r.set("name", pathUtf8(in.stem()));
+        r.set("time", fileTimeMs(in));
+        r.set("xml", xml);
         reply(id, true, std::move(r));
         return;
     }

@@ -15,6 +15,8 @@ Data, with thanks (neither source's own files are included):
 - The parts' stats in `ui/stats.json` come from crosscalc.net's item table.
 - About 140 armour and decor parts are named from the game's 2018-19 item data published in
   [Zicore/CrossoutMarket](https://github.com/Zicore/CrossoutMarket).
+- `ui/designparts.json` (the game's part codes in `/designsave` files and their models) starts from the
+  same item data: its codes whose model is still in the game.
 
 ## three.js
 

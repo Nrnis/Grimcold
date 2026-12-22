@@ -1,7 +1,8 @@
 // Grimcold UI: part browser, 3D viewer + inspector, vehicle builder, colour/texture
 // edits, export.
 import { initSupport, crumb } from './support.js'; // (first: it notes the page's errors from the start)
-import { Viewer, CELL } from './viewer.js';
+import { Viewer, CELL, slotFrame } from './viewer.js';
+import { parseDesign, placements, DesignResolver, prettyCode, steeringCode, rankFits, worldBox, paintOfDye } from './design.js';
 import { Build } from './build.js';
 import { Embers } from './bgfx.js';
 import { Animator, prettyName, firePointsOf } from './anim.js';
@@ -22,7 +23,7 @@ import { parseList, NameIndex } from './checklist.js';
 import { loadSkin, initRanges } from './skin.js';
 import { initTooltips, initSelects, ask } from './gameui.js';
 import { ShaderWarmup } from './warmup.js';
-import { PaintPicker, paintCatalog, normPaint, paintForFile, paintLabel, thumbOf } from './paints.js';
+import { PaintPicker, paintCatalog, normPaint, paintForFile, paintLabel, thumbOf, DEFAULT_COLOR } from './paints.js';
 import { loadEdits, initPartEditor } from './partedit.js';
 // (i18n: the interface's translations. t is imported as tr, so a local `t` (a timer, a count) in this
 // file keeps meaning what it did)
@@ -362,6 +363,7 @@ window.__xo = {
   refs, checklist: () => state.checklist.map((it) => ({ ...it, match: checkItem(it) })),
   maps: mapView, openMap: (name, o) => openMap(name, o), mapList: () => state.map.list, gunfire, ambience, mapEffects, drive, recorder: () => recorder,
   revealRow: (i) => revealRow(i), cardPics: () => cardPics, warmup: () => warmup,
+  designs: { list: () => state.designs, current: () => state.design, setDir: (d) => { state.designDir = d; return refreshDesigns(); }, load: (rec, o) => importDesign(rec, o), fits: (code) => designFits(code), pick: (code, path) => pickDesignPart(code, path), forget: (code) => forgetDesignPick(code), resolver: () => designResolver() },
   paints: { catalog: () => state.paintCatalog, setView: (p) => setViewPaint(p), view: () => state.viewPaint, setMode: (m) => setPaintMode(m), pick: (p, final = true) => pickBuildPaint(p, final), pickers: () => ({ view: viewPicker, build: buildPicker }) },
 }; // e2e hooks
 
@@ -723,6 +725,8 @@ function setUiLang(l) {
   syncSearchPlaceholder();
   if (state.info) { renderViewTools(); renderAnimCard(); }
   renderChecklist();
+  renderDesigns(); // (the Crossout designs card: drawn in code)
+  renderDesignParts();
   if (stickerPackList) fillStickers();
   if ($('mapList').innerHTML) renderMapList(); // (once it was drawn: before, it says what it waits for)
   $('mapKeys').innerHTML = '';
@@ -1224,6 +1228,7 @@ function setView(mode) {
     if (!state.buildRestored) { if (state.gameReady) restoreAutosave(); else state.restorePending = true; }
     renderBuildPanel();
     renderRefs();
+    refreshDesigns();
     $('bTarget').value = String(typeof state.settings.fxTarget === 'number' ? state.settings.fxTarget : 10);
     if (!build.instances.length) build.frame();
   }
@@ -2652,6 +2657,9 @@ $('bNew').addEventListener('click', async () => {
   $('ckText').value = '';
   clearThumbs();
   state.buildFile = { path: '', print: '' };
+  state.design = null;
+  renderDesignParts();
+  renderDesigns();
   renderBuildPanel();
   build.frame();
   autosave();
@@ -2730,6 +2738,251 @@ $('bDup').addEventListener('click', () => build.duplicateSelected().catch((e) =>
 $('bMirror').addEventListener('click', () => build.toggleMirror());
 $('bMirrorSide').addEventListener('click', () => build.mirrorToOtherSide().catch((e) => status(e.message, true)));
 $('bStickerClear').addEventListener('click', () => build.clearStickers());
+
+// ---- Crossout designs (design.js): the game's own vehicle files, from its chat command /designsave ----
+// The card lists the game's design folder (newest first; again whenever the builder opens or the window
+// comes back); a click loads one as the build. Its parts whose model is not known for sure are listed
+// below: each one can be picked from the models that weld best where its parts stand (or found by name);
+// a pick is remembered for every design after it (settings designPicks) and can be forgotten again.
+let designTable = null;
+const designTableOf = () => (designTable ??= fetch('designparts.json').then((r) => r.json()).catch(() => ({})));
+const designPicks = () => (state.settings.designPicks && typeof state.settings.designPicks === 'object' ? state.settings.designPicks : (state.settings.designPicks = {}));
+async function designResolver() {
+  const models = state.files.map((f) => f.name);
+  if (state.designRes?.files === state.files) { state.designRes.r.picks = designPicks(); return state.designRes.r; }
+  const r = new DesignResolver(await designTableOf(), models, designPicks());
+  state.designRes = { files: state.files, r };
+  return r;
+}
+const when = (ms) => { const d = new Date(ms), p = (v) => String(v).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; };
+
+async function refreshDesigns() {
+  if (!state.gameReady) return;
+  try {
+    const r = await call('designList', state.designDir ? { dir: state.designDir } : {});
+    const res = await designResolver();
+    state.designs = (r?.items || []).map((it) => {
+      if (!it.xml) return { ...it, bad: true };
+      try {
+        const d = parseDesign(it.xml), cab = d.parts.find((p) => p.cabin);
+        const hit = cab && res.resolve(cab.code);
+        return { ...it, count: d.parts.length, cabin: hit ? nameOrFile(hit.path) : cab ? prettyCode(cab.code) : '' };
+      } catch (e) { return { ...it, bad: true, error: e.message }; }
+    });
+  } catch { state.designs = []; }
+  renderDesigns();
+}
+function renderDesigns() {
+  const list = state.designs || [];
+  $('dsCount').textContent = list.length ? String(list.length) : '';
+  $('dsNone').hidden = list.length > 0;
+  $('dsList').innerHTML = list.map((d, i) => `<button class="ds-row${d.bad ? ' bad' : ''}${state.design?.path === d.path ? ' on' : ''}" data-i="${i}" title="${esc(d.path)}">
+    <span class="dn">${esc(d.bad ? d.name : d.cabin || d.name)}<span class="dt">${d.bad ? esc(tr(d.error || 'The file can\'t be read')) : when(d.time)}</span></span>
+    ${d.bad ? '' : `<span class="dq">${tr('{n} parts', { n: d.count })}</span>`}</button>`).join('');
+}
+$('dsList').addEventListener('click', (e) => {
+  const b = e.target.closest('.ds-row');
+  const d = b && state.designs?.[+b.dataset.i];
+  if (d && !d.bad) importDesign(d).catch((err) => status(err.message, true));
+});
+$('dsOpen').addEventListener('click', async () => {
+  if (buildBusy()) return;
+  try {
+    const r = await call('designRead', {});
+    if (r) await importDesign(r);
+  } catch (e) { status(e.message, true); }
+});
+window.addEventListener('focus', () => { if (state.view === 'build') refreshDesigns(); }); // (saved in the game meanwhile)
+
+// A design as the build (rec: { path, name, time, xml }). Its parts come onto the floor (by whole half cells).
+async function importDesign(rec, { ask: asking = true } = {}) {
+  if (buildBusy()) return null;
+  if (!state.gameReady) { status('The game data is still being read', true); return null; }
+  const design = parseDesign(rec.xml);
+  if (!design.parts.length) throw new Error('The design has no parts');
+  if (asking && buildDirty() && !(await ask('Load this design in place of the current build? Parts, pictures and the parts list that are not saved will be lost.', { title: 'Load design', yes: 'Load it' }))) return null;
+  if (buildBusy()) return null;
+  const res = await designResolver();
+  const codes = new Map(); // code -> { path, how } | null
+  for (const p of design.parts) if (!codes.has(p.code)) codes.set(p.code, res.resolve(p.code));
+  // the lowest point of the parts that are known, to set the vehicle on the floor
+  let low = Infinity;
+  const spots0 = placements(design);
+  await Promise.all(spots0.map(async (s) => {
+    const hit = codes.get(s.code);
+    if (!hit) return;
+    try { const info = await getInfo(hit.path); low = Math.min(low, worldBox(info, s.position, s.quaternion, s.mirrored).min.y); } catch { /* not loadable: reported by the load */ }
+  }));
+  const spots = placements(design, Number.isFinite(low) ? low : null);
+  // its paint: the dye every part has as the vehicle's paint, others on their parts (a dye the game's
+  // patterns don't have by name: no paint)
+  const paints = spots.map((s) => paintOfDye(s.dye, state.paintCatalog));
+  const known = paints.filter(Boolean), allSame = known.length === spots.length && known.every((p) => p.tex === known[0].tex);
+  const data = {
+    app: 'Grimcold', kind: 'build', version: 1, name: tr('Design {when}', { when: when(rec.time || Date.now()) }),
+    parts: spots.flatMap((s, i) => {
+      const hit = codes.get(s.code);
+      if (!hit) return [];
+      return [{ path: hit.path, skin: '', position: s.position, rotation: s.quaternion, mirrored: s.mirrored, ...(steeringCode(s.code, hit.path) ? { st: true } : {}), ...(!allSame && paints[i] ? { paint: paints[i] } : {}) }];
+    }),
+    paint: allSame ? known[0] : { color: build.paintColor || DEFAULT_COLOR, amount: 0 },
+  };
+  claimRestore();
+  const failed = await loadBuildFile(data, '', { quiet: true, design: { path: rec.path || '', name: rec.name || '', time: rec.time || 0, design, spots, codes, open: null, all: false, fits: new Map() } });
+  if (failed === null) return null;
+  state.buildFile = { path: '', print: '' }; // (not a Grimcold file: Save asks where)
+  autosave();
+  syncSaveState();
+  renderDesigns();
+  renderDesignParts();
+  const missing = spots.filter((s) => !codes.get(s.code)).length;
+  if (!failed.length) status(missing ? tr('Design loaded: {n} of {all} parts, {m} not found (listed under Crossout designs)', { n: data.parts.length, all: spots.length, m: missing }) : tr('Design loaded ({n} parts)', { n: data.parts.length }), missing > 0, missing > 0);
+  return { placed: data.parts.length, missing, failed: failed.length };
+}
+
+// The builder's parts that stand where a code's parts of the design do (as its model).
+function designInstances(code, path) {
+  const spots = state.design?.spots.filter((s) => s.code === code) || [];
+  const at = (v, p) => Math.hypot(v.x - p[0], v.y - p[1], v.z - p[2]) < 1e-3;
+  return build.instances.filter((inst) => inst.path === path && spots.some((s) => inst.mirrored === s.mirrored && at(inst.group.position, s.position)));
+}
+// The codes the card lists: those not known for sure (not found, matched by name, picked), or all of them.
+function renderDesignParts() {
+  const d = state.design;
+  $('dsParts').hidden = !d;
+  if (!d) return;
+  const rows = [...d.codes.entries()].map(([code, hit]) => ({ code, hit, n: d.spots.filter((s) => s.code === code).length }));
+  const unsure = rows.filter((r) => !r.hit || r.hit.how !== 'table');
+  const shown = d.all ? rows : unsure;
+  const order = (r) => (!r.hit ? 0 : r.hit.how === 'name' ? 1 : r.hit.how === 'pick' ? 2 : 3);
+  shown.sort((a, b) => order(a) - order(b) || prettyCode(a.code).localeCompare(prettyCode(b.code)));
+  const missing = rows.filter((r) => !r.hit).reduce((a, r) => a + r.n, 0);
+  $('dsPartsTitle').textContent = d.all ? tr('All parts of the design') : unsure.length ? (missing ? tr('{n} parts not found', { n: missing }) : tr('Parts to check')) : tr('Every part found');
+  $('dsAll').textContent = d.all ? tr('Only the ones to check') : tr('All parts ({n})', { n: rows.length });
+  $('dsPartList').innerHTML = shown.map((r) => {
+    const what = !r.hit ? tr('Not found') : r.hit.how === 'name' ? tr('{name} · guessed', { name: nameOrFile(r.hit.path) }) : r.hit.how === 'pick' ? tr('{name} · your pick', { name: nameOrFile(r.hit.path) }) : nameOrFile(r.hit.path);
+    const open = d.open === r.code;
+    return `<div class="ds-part${!r.hit ? ' missing' : r.hit.how === 'name' ? ' guess' : ''}${open ? ' open' : ''}" data-code="${esc(r.code)}" title="${esc(r.code)}">
+      <span class="cq">${r.n}×</span><span class="cn">${esc(prettyCode(r.code))}<span class="cs">${esc(what)}</span></span>
+      <button class="cgo" data-act="pick">${open ? tr('Close') : r.hit ? tr('Change') : tr('Pick')}</button></div>${open ? designPickHtml(r) : ''}`;
+  }).join('');
+  if (d.open) {
+    const box = $('dsPartList').querySelector('.ds-pick input');
+    if (box && d.query) box.value = d.query;
+    if (box && state.dsFocus) { box.focus(); box.setSelectionRange(box.value.length, box.value.length); }
+  }
+}
+function designPickHtml(r) {
+  const d = state.design, f = d.fits.get(r.code), picked = designPicks()[r.code];
+  const q = (d.query || '').trim().toLowerCase();
+  let list, note = '';
+  if (q) {
+    const res = state.designRes?.r;
+    list = (res?.models || []).map((path) => ({ path, name: nameOrFile(path) })).filter((c) => c.name.toLowerCase().includes(q) || c.path.toLowerCase().includes(q))
+      .sort((a, b) => a.name.toLowerCase().indexOf(q) - b.name.toLowerCase().indexOf(q) || a.name.localeCompare(b.name)).slice(0, 40);
+    if (!list.length) note = tr('No part by that name');
+  } else if (f === 'busy') { list = []; note = tr('Finding the parts that fit there…'); }
+  else { list = (f || []).map((c) => ({ path: c.path, name: nameOrFile(c.path) })); if (Array.isArray(f) && !list.length) note = tr('Nothing welds there: find it by name'); }
+  return `<div class="ds-pick" data-code="${esc(r.code)}">
+    <input type="search" placeholder="${esc(tr('Find a part by name'))}" spellcheck="false">
+    ${note ? `<span class="ds-note">${esc(note)}</span>` : ''}
+    <div class="ds-cands">${list.map((c) => `<button class="ds-cand${r.hit?.path === c.path ? ' on' : ''}" data-path="${esc(c.path)}" title="${esc(c.path)}">${esc(c.name)}<span class="cf">${esc(stem(c.path))}</span></button>`).join('')}</div>
+    ${picked ? `<button class="ds-forget" data-act="forget">${tr('Forget my pick')}</button>` : ''}
+  </div>`;
+}
+$('dsAll').addEventListener('click', () => { if (state.design) { state.design.all = !state.design.all; renderDesignParts(); } });
+$('dsPartList').addEventListener('click', (e) => {
+  const d = state.design;
+  if (!d) return;
+  const cand = e.target.closest('.ds-cand');
+  if (cand) { const code = cand.closest('.ds-pick').dataset.code; pickDesignPart(code, cand.dataset.path).catch((err) => status(err.message, true)); return; }
+  if (e.target.closest('[data-act="forget"]')) { forgetDesignPick(e.target.closest('.ds-pick').dataset.code).catch((err) => status(err.message, true)); return; }
+  if (e.target.closest('.ds-pick')) return;
+  const row = e.target.closest('.ds-part');
+  if (!row) return;
+  const code = row.dataset.code;
+  if (e.target.closest('[data-act="pick"]')) {
+    d.open = d.open === code ? null : code;
+    d.query = '';
+    state.dsFocus = false;
+    renderDesignParts();
+    if (d.open) designFits(code).catch((err) => status(err.message, true));
+    return;
+  }
+  // a click on the row: its parts selected in the builder
+  const hit = d.codes.get(code);
+  const ids = hit ? designInstances(code, hit.path).map((i) => i.id) : [];
+  if (ids.length) build.setSelection(ids);
+});
+$('dsPartList').addEventListener('input', (e) => {
+  if (!e.target.matches('.ds-pick input') || !state.design) return;
+  state.design.query = e.target.value;
+  state.dsFocus = true;
+  renderDesignParts();
+});
+
+// The models of a code's kind that weld best where its parts stand (the vehicle's other parts as they are).
+async function designFits(code) {
+  const d = state.design;
+  if (!d || d.fits.has(code)) return d?.fits.get(code);
+  const res = await designResolver();
+  const spots = d.spots.filter((s) => s.code === code), hit = d.codes.get(code);
+  const mine = new Set(hit ? designInstances(code, hit.path) : []);
+  const others = build.instances.filter((i) => !mine.has(i)).map((i) => ({ slots: i.slotsWorld || [], box: worldBox(i.info, i.group.position.toArray(), i.group.quaternion.toArray(), i.mirrored) }));
+  d.fits.set(code, 'busy');
+  renderDesignParts();
+  const cands = res.candidates(code);
+  busy(true, 'Finding the parts that fit there…');
+  let list = [];
+  try {
+    list = await rankFits(spots, cands, others, getInfo, { slotFrame, onProgress: (k, n) => { $('busyText').textContent = tr('Finding the parts that fit there… {k}/{n}', { k, n }); }, cancelled: () => state.design !== d });
+  } finally { busy(false); }
+  if (state.design !== d) return null;
+  d.fits.set(code, list);
+  renderDesignParts();
+  return list;
+}
+
+// A model for a code: its parts placed as that model (in place of the ones there), remembered for later designs.
+async function pickDesignPart(code, path) {
+  const d = state.design;
+  if (!d || buildBusy()) return;
+  const old = d.codes.get(code);
+  const spots = d.spots.filter((s) => s.code === code);
+  const before = old ? designInstances(code, old.path) : [];
+  for (const inst of before) build.removeInstance(inst);
+  for (const s of spots) {
+    const i = d.spots.indexOf(s);
+    const paint = d.design.parts[i] ? paintOfDye(d.design.parts[i].dye, state.paintCatalog) : null;
+    await build.createInstance({ path, position: s.position, quaternion: s.quaternion, mirrored: s.mirrored, st: steeringCode(code, path), paint: paint && !build.paint ? paint : null });
+  }
+  build.commit();
+  designPicks()[code] = path;
+  call('setSettings', { designPicks: designPicks() }).catch(() => {});
+  if (state.designRes) state.designRes.r.memo.delete(code);
+  d.codes.set(code, { path, how: 'pick' });
+  d.open = null;
+  renderBuildPanel();
+  renderDesignParts();
+  status(tr('{name}: {n} placed', { name: nameOrFile(path), n: spots.length }));
+}
+// Back to what Grimcold finds for the code by itself (its parts as that, or taken off when nothing).
+async function forgetDesignPick(code) {
+  const d = state.design;
+  if (!d || buildBusy()) return;
+  delete designPicks()[code];
+  call('setSettings', { designPicks: designPicks() }).catch(() => {});
+  const res = await designResolver();
+  res.memo.delete(code);
+  const now = res.resolve(code), old = d.codes.get(code);
+  if (old) for (const inst of designInstances(code, old.path)) build.removeInstance(inst);
+  if (now) for (const s of d.spots.filter((x) => x.code === code)) await build.createInstance({ path: now.path, position: s.position, quaternion: s.quaternion, mirrored: s.mirrored, st: steeringCode(code, now.path) });
+  build.commit();
+  d.codes.set(code, now);
+  d.open = null;
+  renderBuildPanel();
+  renderDesignParts();
+}
 
 // ---- stickers (stickers.js): the game's, stuck on the builder's vehicle -------------------------------
 let stickerPackList = null; // pack -> bases (from the game's file list)
@@ -2954,8 +3207,11 @@ async function saveBuild({ as = false, outPath } = {}) { // (outPath: the tests'
 // Opens a build: its colour edits and replaced images take the place of the old build's (they are
 // not merged in). Parts that can't be loaded are kept in the build file (build.unloaded) and named
 // in a warning that stays on the status line.
-async function loadBuildFile(data, from = '', { quiet = false } = {}) {
+async function loadBuildFile(data, from = '', { quiet = false, design = null } = {}) {
   if (!data || data.kind !== 'build' || !Array.isArray(data.parts)) throw new Error('not a Grimcold build');
+  state.design = design; // (the Crossout design it is, else none: its parts list goes)
+  renderDesignParts();
+  renderDesigns();
   busy(true, 'Loading the build…');
   state.loadingBuild = (state.loadingBuild || 0) + 1; // (a count: an older load ending must not say "done" for a newer one)
   let job, held = null;
@@ -3477,7 +3733,9 @@ async function afterGameChange(g) {
     await loadFiles();
     if (state.info && state.view === 'part') openModel(state.info.path, { skin: state.skin, lod: state.lod, keepCamera: true });
     state.gameReady = true;
+    state.designRes = null; // (the game's files changed)
     if (state.restorePending || state.view === 'build') restoreAutosave();
+    if (state.view === 'build') refreshDesigns();
     if (state.view === 'map') loadMapList();
   }
   return g.ok;
@@ -3725,6 +3983,7 @@ document.addEventListener('keydown', (e) => {
     if (init.game.ok) {
       await loadFiles();
       state.gameReady = true;
+      if (state.view === 'build') refreshDesigns();
       renderMapGun(); // (the Fire card's guns: from the file list)
       if (state.restorePending) restoreAutosave(); // the builder was opened while the archives were read
       if (state.view === 'map') loadMapList();

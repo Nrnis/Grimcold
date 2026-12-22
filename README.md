@@ -36,7 +36,8 @@ and that one.
   with its textures, skins, paints and animations; guns fire with the game's own effects and sounds.
   Recolour, repaint or replace any texture.
 - **Vehicle Builder**: put parts together on the game's weld points, with the garage's snapping,
-  turning, symmetry and vehicle stats, then take the vehicle for a test drive.
+  turning, symmetry and vehicle stats, then take the vehicle for a test drive. Vehicles saved in the
+  game with its chat command `/designsave` load straight into it.
 - **Maps**: fly or drive through the game's maps, with their terrain, grass, trees, water, lamps,
   weathers, skies and sounds.
 - **Export**: parts, vehicles and whole maps as glTF / GLB or OBJ, textures as PNG or DDS.

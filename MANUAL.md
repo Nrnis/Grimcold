@@ -443,13 +443,42 @@ Switch to **Vehicle Builder** at the top to put parts together like in the game'
   Viewer starts them in: aim, steering and the other parameters at 0, the idle at its start. The
   pose a model was made in is often another one (a mortar's barrel stands straight up in it).
 
+### Loading a vehicle from the game (/designsave)
+
+In Crossout, in the garage with the vehicle you want, type **/designsave** in the chat. The game
+writes that vehicle to a file of its own in `%LOCALAPPDATA%\Targem\Crossout\design` (named with a
+number, like `FFBF312A.design`). The builder's **Crossout designs** card lists that folder, newest
+first: each design by its cabin, when it was saved (24-hour time) and its number of parts. It reads
+the folder again whenever the builder opens and whenever Grimcold's window comes back to the front,
+so a design saved while Grimcold runs shows up when you switch back. A file that can't be read is
+listed with why.
+
+- **Click a design** to load it as the build (with unsaved changes in the current build it asks
+  first). **Open a design file…** loads a `.design` from anywhere (a friend's, a copy).
+- Every part goes where the design has it, turned and mirrored as in the game, and the vehicle is
+  set on the floor. Steering wheels come in as steering ones. The design file itself is never
+  changed: **Save as…** keeps the vehicle as a Grimcold build.
+- The game's files name the parts by codes (`CarPart_Military_box_4x1x8`) that no file of the game
+  readable today links to a model. Grimcold knows 630 of them (`ui/designparts.json`: the game's
+  2018-19 item data where the model is still in the game, and newer ones matched and checked on
+  real designs) and matches others by their name.
+- Below the list, the parts that need a look: **Not found** (no model known for that code; those
+  parts are not placed), **guessed** (matched by name) and **your pick**. **All parts** lists every
+  kind of part in the design with what it became. Click a line to select those parts in the
+  builder. **Pick** (or **Change**) lists the models of that kind that weld best where those parts
+  stand, best first, with a box to find any part by name; a click puts that model in every one of
+  those places (Ctrl+Z takes them off again). A pick is remembered for every design loaded after
+  it; **Forget my pick** goes back to what Grimcold finds by itself.
+- The paint comes along when the game has the pattern of that name (`pic_<name>` in the file);
+  other paints and stickers stay off.
+
 ### Rebuilding a vehicle from the game
 
-Crossout keeps builds and blueprints on its servers: nothing on your PC holds their parts and
-places (the game's logs only name blueprints by number), and the only ways to read them out of
-the running game (its memory or its network traffic) are what BattlEye bans for. So a vehicle is
-rebuilt here once, and two things make that quick. Both are saved with the build (`.xobuild` and
-the autosave).
+Crossout keeps builds and blueprints on its servers: apart from `/designsave` (above), nothing on
+your PC holds their parts and places (the game's logs only name blueprints by number), and the only
+ways to read them out of the running game (its memory or its network traffic) are what BattlEye bans
+for. So a vehicle you can't `/designsave` (someone else's, from the Exhibition) is rebuilt here
+once, and two things make that quick. Both are saved with the build (`.xobuild` and the autosave).
 
 - **Parts to place**: type or paste the vehicle's parts, one per line with how many
   (`Werewolf`, `4 Bigfoot ST`, `2x Scorpion`, `Lightweight frame 6×4 x3`, `Tusk: 3`,
@@ -1045,6 +1074,7 @@ node tools\e2e_build.mjs [--snap-dir d] Vehicle Builder with real clicks and key
 node tools\e2e_quit.mjs                closing the app mid-export cancels it quickly and leaves no half-written file
 node tools\e2e_fixes.mjs               regression checks for the bugs a 2026-10-01 review found, each set up the way it was found
 node tools\e2e_rebuild.mjs             the rebuilding aids: parts checklist and reference pictures (with a restart)
+node tools\e2e_design.mjs [--snap-dir d] Crossout designs (/designsave): the folder's list, loading one with a click (parts welded, mirrored, on the floor), the parts not found, Pick by best fit, undo, a pick remembered and forgotten, find by name, damaged files
 node tools\e2e_place.mjs               a held part's snap (the cursor swept over a cabin: welded, no jumps, sliding past a part, kept off the edge) and its turns (R / T / Y, Q / E and the card's arrows as seen, shown turning)
 node tools\e2e_maps.mjs                Maps mode with real keys and mouse: list, flying (W A S D, Space, Shift, 1-9, wheel, drag), sky, grass, decals, toggles, modes, selecting objects (click, Ctrl, box, F, H, Esc), firing (V), exports
 node tools\e2e_look_ibl.mjs            Maps' light from the game's light probes: the capture and its place, the exposure, the sun in the same units (at the captures' share), the camera (white balance, curve, LUT; Maps only), other weathers, a hangar hall's own probe, the export's sun and sky
@@ -1057,7 +1087,7 @@ node tools\e2e_look_scene.mjs          a map's own lights (pools, flares, beams,
 node tools\e2e_support.mjs             Donations and Bug report: the pages, the links, the details (no user or computer name), GitHub's form filled in, the page's errors, reports to a stand-in for Sentry, a real crash and its minidump sent
 node tools\e2e_reports.mjs             the reports' hard cases: every kind of crash (access violation, stack overflow, uncaught C++ exception, abort, invalid parameter, pure call), the page's and the GPU process crashing, names taken out in every spelling, the log rotating, the server down / failing / busy, 20 a day, 10 crashes kept, automatic reports at the next start
 node tools\e2e_warmup.mjs              Maps' shaders built ahead: a map's shader recipes kept, built in the garage while idle after a restart (none while the mouse moves), the map then asking for none that was not
-node tools\e2e_all.mjs                 all 17 suites in turn, summed up
+node tools\e2e_all.mjs                 all 24 suites in turn, summed up
 node tools\fxcheck.mjs [filter] [--list n]   read every particle effect and play the one-shot ones: how well the space they fill matches the bounds the game stored
 node tools\gunsweep.mjs [filter] [--json f]  fire every gun of the game once at the target: effects, round models and sounds found, rounds landing, hits on it, page errors
 build\xotest.exe sounds [substring] | sound <name> <out.ogg> | soundscan   the sound banks' samples; one as Ogg Vorbis; every one converted and its Ogg pages checked

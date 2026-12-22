@@ -453,6 +453,18 @@
             <button id="bSaveAs" class="btn small" title="Save under another name (Ctrl+Shift+S)"><i class="gi" data-gi="icn_save"></i>Save as…</button>
           </div>
         </section>
+        <section class="card" id="bDesignCard">
+          <h3>Crossout designs <span id="dsCount" class="count"></span></h3>
+          <div id="dsList" class="ds-list"></div>
+          <p id="dsNone" class="hint" hidden>None yet: type <b>/designsave</b> in the game's chat.</p>
+          <div class="row">
+            <button id="dsOpen" class="btn small" title="A .design file from anywhere (a friend's, a copy)">Open a design file…</button>
+          </div>
+          <div id="dsParts" class="ds-parts" hidden>
+            <h4><span id="dsPartsTitle"></span><button id="dsAll" class="ds-all"></button></h4>
+            <div id="dsPartList" class="ds-part-list"></div>
+          </div>
+        </section>
         <section class="card" id="bCheckCard">
           <h3>Parts to place <span id="ckCount" class="count"></span></h3>
           <div id="ckList" class="ck-list"></div>

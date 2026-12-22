@@ -155,10 +155,10 @@ in each other than 3 cm; welded parts only touch: depth 0). Same TCF container a
 block of type 9:
 
 ```
-+0x00 u32 kind (19, 20: 4x4 matrix per shape; 21: quaternion + offset)   u32 hash   u32 shapes   u32 0
++0x00 u32 kind (19, 20: 4x4 matrix per shape; 21, 22: quaternion + offset)   u32 hash   u32 shapes   u32 0
 +0x10 u32 0   u32 string-table size   u32 geometry size   u32 0
-+0x20 shapes x 128 bytes (96 for kind 21):
-        transform: 4x4 row-major, translation in the last row (kind 21: quat xyzw, then vec3 + pad)
++0x20 shapes x 128 bytes (96 for kinds 21, 22):
+        transform: 4x4 row-major, translation in the last row (kinds 21, 22: quat xyzw, then vec3 + pad)
         then u32 type (3 convex hull; 4 a triangle mesh, not convex), +0x18 u32 material name
         offset, +0x20 u32 geometry offset, then node references (-1: none)
       string table: "\0Metal_Base\0..." (material names, node names such as "pitch", "yaw")
@@ -170,6 +170,15 @@ block of type 9:
 and its projectiles); 64 of 2,890 shapes are type 4. No vehicle part or weapon uses a rotated shape
 (only offsets). The hulls sit within 1 cm of the visible mesh's box for 56 % of the models, within
 15 cm for 95 %; some are bigger on purpose (a radar's sweep disc, a cabin's wide platform).
+
+Game 2.42.10 (2026-12-02) wrote every `.mdp` again: file version 9 (was 8 or 9) and kind 22 for
+all of them, in the kind 21 layout. A kind 21 file changed in just those two numbers (`wheel_r17`,
+`buggy_start`: byte for byte the same otherwise); a kind 19 or 20 file now has quaternions instead of
+matrices (96-byte shapes, so a different size). Read as kind 21, 2,084 of the 2,098 files give hulls
+(the 14 others: type 4 shapes only), and of the 2,064 files both versions have, 2,038 give the very
+same hulls as 2.40 did, 7 the same within 0.1 mm, 13 none in either (type 4), and 6 the game reshaped (two barrel piles, two
+radio towers, the mine and the mine trap, which got a second hull); no frame, cabin or wheel among
+them. Read with the 4x4 layout, a 2.42 file gives no hull at all.
 
 ### Mesh block (type 0)
 
@@ -1035,6 +1044,63 @@ with a local libvorbis at every quality and keeps them in `src/xo/VorbisSetups.i
 those setups is a short (256) or long (2048) block, by the bit after a packet's type bit; a page's
 granule position is the frames decoded so far, the last page's the sample's frame count. Wrapped
 in Ogg pages this way, every sample decodes to exactly its frame count (`xotest soundscan`).
+
+## Vehicle designs: `.design` (the chat command `/designsave`, 2026-12-03, game 2.42.10)
+
+`/designsave` typed in the game's chat in the garage writes the vehicle there to
+`%LOCALAPPDATA%\Targem\Crossout\design\<8 hex digits>.design` (the only place on the PC that holds a
+build's parts and places; the game itself does not read it back).
+
+- File: `"LMXX"`, u32 LE size of the text, then one zstd frame (at byte 8) holding XML. A 76-part
+  vehicle is 1,275 bytes, 3.7 kB unpacked.
+- `<CarDesign numParts="76" type="Car" carHero="Agressor">` (the hero is the vehicle's driver)
+  - `<Chassis def="Cabin_Mech1:Cabins_23" pos="0.000 3.450 0.000" dye="pic_NY_event_2024" weaponGroup="3">`:
+    the cabin. `def` is `code:icon group_index`; the part after `:` is the garage's group, not needed.
+  - inside it, one `<Part def="CarPart_X[:group]" weld_pos="x y z" weld_rot_idx="n" weld_mirror="1" dye="..." weaponGroup="n"/>`
+    per part (`weld_rot_idx` left out = 0, `weld_mirror` left out = not mirrored).
+  - after it `<Decal def="Decal_dow03" pos="..." rot="..."/>` (a sticker: `textures/stickers/dogs_of_war/dow03`).
+- `weld_pos` is the part model's origin in the game's space (left-handed, Y up: glTF = (x, y, -z)),
+  on the 0.15 m lattice (a few are a millimetre or two off it, `0.001 3.448 1.497`: rounded onto it). The cabin of the one design read sat at y 3.45 with the hover legs' feet at
+  -0.29: the builder sets the vehicle on its floor by whole half cells.
+- `weld_rot_idx` n = 4 f + s, in the game's space: the model's own X axis goes to the f-th of +X -X +Y
+  -Y +Z -Z; its Y axis to the s-th of +A1 -A1 +A2 -A2, where A1, A2 are the two axes after X's axis in
+  turn (X -> Y, Z; Y -> Z, X; Z -> X, Y); its Z axis is X × Y. In glTF that is S·R·S with
+  S = diag(1, 1, -1). `weld_mirror` flips the model's own X first (the builder's mirrored part:
+  scale x -1, then the turn). Read off the 76-part design: with this rule 223 pairs of weld points meet
+  between the parts that were known then (24 distinct turns; the 5 overlaps left are of boxes, not
+  of the parts' hulls), every left/right pair comes out mirror-symmetric, and both hover legs weld with all 4
+  points. A free fit of the 24 turns gave the same matrices where the welds decide; simple
+  "turn about X, Y, Z in a loop" tables scored far lower.
+- Part codes: the game's item codes (`CarPart_Military_box_4x1x8`, `Cabin_Mech1`). No file the game
+  leaves readable names their models (all 1,427 .lua / .xml / .mxml / .txt files searched; the item
+  table is in the encrypted packs). The old `gamedata/def/ex/car_editor_*.lua` (CrossoutMarket,
+  0.9.135) give `Def.<code>.model` for 634 codes: 582 models still exist, 10 moved (same file name
+  elsewhere), 42 are gone (Grid_1..4's `scrap_const/lattice`, the PROTO wheels, ...). Codes ending in
+  `_S` / `_RS_` are the steering versions of a wheel (the same model). Newer codes were matched by
+  name and checked by welds at their real place in the design: Grid_1 / Grid_2 are now
+  `scrap_armor/armorgrid_4x2` / `armorgrid_4x4` (same cell sizes as the old lattice boxes),
+  `Gun_Lcannon_Legend` (group AutoCannonsHold) is `revolver_laser_legend` (Athena),
+  `ChassisBase1x8` `truck_base/set_truck_base_1x8`, `LegVertical_Epic_02` `leg_vertical_epic_02`,
+  `DamageDealer_legend` `damage_dealer_fslot_legend`, `PowerGiverExplosive_legend2`
+  `generator_danger_legend`, `RadarHalf_legend` `radar_legend`, `Gun_FHT` `fht_legend`,
+  `CarHorn_newyear_2024` `decor/beep_nyear2024`, structure codes `<Faction>_<rest>` the faction's
+  `<faction>_const/` model named `<rest>` (`Military_Bumper1_Left` = `military_const/bumper1/bumper1_l`).
+  From a second design (a 79-part Moby 935 car, 2026-12-06), checked by welds (every part welds to a
+  neighbour) and the in-game names of its parts list: `Cabin_Moby_935` `cabins/moby_935`; codes without
+  a faction are the Avia kit's (`corner_2x1x3_l/_r`, `boxslope_2x1x4`, `boxslope_1x2x4_l/_r`: the
+  junk / workers files of those names weld worse); `Structure_Assassins_Boxslope_01_l/_r`
+  `assassins_const/boxslope_1x3x7_l/_r` (Slate), `Structure_Ravagers_Corner_01_L/_R`
+  `ravagers_const/corner_1x1x4_l/_r` (Pteruges), `Structure_Junk_Corner_4x2x1_L/_R`
+  `junk_const/boxslope_1x2x4_l/_r` (Battle walker stand), `Military_Resist_Boxslope_6x1x3`
+  `military_const/boxslope_6x1x3` (Armoured panel), `WheelMedium_epic` (and `_S`) `wheel_oracle_epic`
+  (Hermit), `ChassisBase_LShape4x8_l/_r` `truck_base/truck_base_4x8_lshaped` / `_mirrored` ("Corner
+  frame 8×4×1"; the swapped pair leaves a part welded to nothing). The Countdown hologram
+  (`Hologram_BP2024_04`) is an effect, no part model.
+  All of it is `ui/designparts.json`. Not found yet: `Cabin_Mech1` (by welds alone junk_cab2,
+  nyear2023_cab and scientists_cab7 fit about equally), `FakePowerGiver_legend`, `Wade_Doll` (every
+  doll has one weld point).
+- `dye`: a paint by its `Pic_<name>` entry (the 2018 strings name the patterns `Pic_<texture>`);
+  `pic_NY_event_2024` has no texture of that name in the readable packs.
 
 ## File names and in-game names
 

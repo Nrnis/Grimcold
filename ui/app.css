@@ -528,6 +528,42 @@ code { font: 12px Consolas, monospace; background: #0e0f12; padding: 1px 4px; bo
 .ck-row input[type=checkbox] { justify-self: center; accent-color: var(--ok); margin: 0; }
 .ck-row .cgo { background: none; border: 1px solid var(--line); border-radius: 5px; padding: 0 7px; font-size: 11px; color: var(--dim); }
 .ck-row.go:hover .cgo { color: var(--text); border-color: var(--accent); }
+/* the game's saved designs (/designsave) and their parts that need a look */
+.ds-list { display: flex; flex-direction: column; gap: 1px; max-height: 190px; overflow-y: auto; margin: 0 -4px 6px; }
+.ds-list:empty { display: none; }
+.ds-row { display: grid; grid-template-columns: 1fr auto; gap: 6px; align-items: center; padding: 3px 4px; border-radius: 5px; cursor: pointer; background: none; border: 0; color: var(--text); text-align: left; font: inherit; }
+.ds-row:hover { background: #2a2e35; }
+.ds-row.on { background: #2c241c; }
+.ds-row .dn { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ds-row .dt { display: block; font-size: 11px; color: var(--faint); font-variant-numeric: tabular-nums; }
+.ds-row .dq { font-variant-numeric: tabular-nums; font-size: 12px; border-radius: 999px; padding: 0 7px; background: var(--bg); color: var(--dim); }
+.ds-row.bad { cursor: default; }
+.ds-row.bad .dt { color: var(--err); }
+.ds-parts { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 6px; }
+.ds-parts h4 { display: flex; align-items: baseline; gap: 8px; margin: 0 0 4px; font-size: 12px; font-weight: 600; color: var(--dim); }
+.ds-all { margin-left: auto; background: none; border: 0; padding: 0; font-size: 11px; color: var(--accent2); cursor: pointer; }
+.ds-all:hover { text-decoration: underline; }
+.ds-part-list { display: flex; flex-direction: column; gap: 1px; max-height: 360px; overflow-y: auto; margin: 0 -4px; }
+.ds-part { display: grid; grid-template-columns: 34px 1fr auto; gap: 6px; align-items: center; padding: 3px 4px; border-radius: 5px; cursor: pointer; }
+.ds-part:hover { background: #2a2e35; }
+.ds-part .cq { font-variant-numeric: tabular-nums; font-size: 12px; text-align: center; border-radius: 999px; padding: 0 6px; background: var(--bg); color: var(--dim); }
+.ds-part .cn { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ds-part .cs { display: block; font-size: 11px; color: var(--faint); overflow: hidden; text-overflow: ellipsis; }
+.ds-part.missing .cq, .ds-part.missing .cs { color: var(--warn); }
+.ds-part.guess .cs { color: var(--accent2); }
+.ds-part .cgo { background: none; border: 1px solid var(--line); border-radius: 5px; padding: 0 7px; font-size: 11px; color: var(--dim); }
+.ds-part:hover .cgo, .ds-part.open .cgo { color: var(--text); border-color: var(--accent); }
+.ds-pick { margin: 2px 0 6px 40px; display: flex; flex-direction: column; gap: 4px; }
+.ds-pick input { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; color: var(--text); font-size: 12px; outline: none; }
+.ds-pick input:focus { border-color: var(--accent); }
+.ds-pick .ds-cands { display: flex; flex-direction: column; gap: 1px; max-height: 220px; overflow-y: auto; }
+.ds-pick .ds-cand { display: flex; align-items: baseline; gap: 6px; background: none; border: 0; border-radius: 4px; padding: 2px 6px; color: var(--text); text-align: left; font: inherit; font-size: 12px; cursor: pointer; }
+.ds-pick .ds-cand:hover { background: #2a2e35; }
+.ds-pick .ds-cand.on { color: var(--accent2); }
+.ds-pick .ds-cand .cf { color: var(--faint); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ds-pick .ds-note { font-size: 11px; color: var(--faint); }
+.ds-pick .ds-forget { align-self: flex-start; background: none; border: 1px solid var(--line); border-radius: 999px; padding: 0 8px; font-size: 11px; color: var(--dim); }
+.ds-pick .ds-forget:hover { color: var(--err); border-color: var(--err); }
 .ck-edit { margin-top: 6px; }
 .ck-edit summary { cursor: pointer; color: var(--accent2); font-size: 12px; }
 .ck-edit textarea { width: 100%; box-sizing: border-box; margin-top: 6px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; color: var(--text); font: 12px/1.45 Consolas, monospace; resize: vertical; outline: none; }

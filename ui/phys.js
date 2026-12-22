@@ -5,16 +5,21 @@
 //
 // Layout (little-endian). Header "TCF MODEL_PHYS\0\0", u32 version, u32 blocks, u64 directory
 // offset; directory entries { u32 type, u32 size, u64 offset }. Block type 9:
-//   u32 kind (19, 20: a 4x4 matrix per shape; 21: quaternion + offset), u32 hash, u32 shapes, u32 0
+//   u32 kind (19, 20: a 4x4 matrix per shape; 21, 22: quaternion + offset), u32 hash, u32 shapes, u32 0
 //   u32 0, u32 string table size, u32 geometry size, u32 0
-//   per shape (128 bytes; 96 for kind 21): transform (row vectors: translation in the last row),
+//   per shape (128 bytes; 96 for kinds 21, 22): transform (row vectors: translation in the last row),
 //     then u32 type (3 convex hull; 4 triangle mesh, not convex: left out), +0x18 u32 material name
 //     offset, +0x20 u32 geometry offset, node references
 //   string table (material and node names)
 //   per shape, at its geometry offset: vec4 box min, vec4 box max, u32 point count (16-byte row),
 //     u32 index count (16-byte row), points (vec4), indices (u32, triangles)
 // 2,060 of the 2,066 .mdp files under models/ read this way (the 6 others: one laser weapon and
-// its projectiles; parts without hulls are tested by their box instead).
+// its projectiles; parts without hulls are tested by their box instead). Game 2.42 wrote every
+// .mdp again as file version 9, kind 22, in the kind 21 layout (a kind 21 file: only those two
+// numbers changed; a kind 19/20 file: its matrices now quaternions): 2,084 of 2,098 read, and of the
+// 2,064 files both versions have, all give the 2.40 hulls (within 0.1 mm) but 6 the game reshaped
+// (loot, radio towers, mines). (Read as kind 19, no part had hulls: every part stood in by its box,
+// and a wheel on a cabin's side "overlapped" it.)
 // Game space; glTF space (the viewer's) mirrors z like the meshes.
 import * as THREE from 'three';
 
@@ -44,7 +49,7 @@ export function parsePhys(buf) {
     const d = dir + b * 16, type = u32(d), size = u32(d + 4), off = Number(dv.getBigUint64(d + 8, true));
     if (type !== 9 || off + size > buf.byteLength || size < 32) continue;
     const kind = u32(off), count = u32(off + 8), strings = u32(off + 0x14);
-    const quat = kind === 21, hs = quat ? 96 : 128, ts = quat ? 32 : 64;
+    const quat = kind === 21 || kind === 22, hs = quat ? 96 : 128, ts = quat ? 32 : 64;
     const geo = off + 32 + count * hs + strings, end = off + size;
     if (count > 256 || geo > end) return null;
     const hulls = [];
