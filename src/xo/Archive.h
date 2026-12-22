@@ -51,7 +51,7 @@ class GameData {
     bool read(std::string_view name, std::vector<uint8_t> &out, std::string *err) const;
     // Bytes [offset, offset + size) of a file: only the chunks that hold them are read and
     // decompressed (a texture's small mips without the big ones before them).
-    bool readRange(const Entry &e, uint64_t offset, uint64_t size, std::vector<uint8_t> &out, std::string *err) const;
+    bool readRange(const Entry &e, uint64_t offset, uint64_t size, std::vector<uint8_t> &out, std::string *err, size_t front = 0) const;
 
     const std::vector<Entry> &entries() const { return entries_; }
     const std::vector<Pack> &packs() const { return packs_; }

@@ -306,9 +306,9 @@ export class Water {
   // the maps a water draws with (shared through the viewer's texture cache)
   textures(item) {
     const { w, u, m } = item;
-    const tex = (base, role, slot, then) => {
+    const tex = (base, role, slot, then, clamp = false) => {
       if (!base) return;
-      const e = this.v.acquireTexture(base, role, 0);
+      const e = this.v.acquireTexture(base, role, 0, clamp);
       this.entries.push(e);
       e.promise.then(({ tex: t, head }) => {
         if (this.disposed) return;
@@ -346,10 +346,7 @@ export class Water {
         this.v.dirty = true;
       }, () => {});
     }
-    if (this.flow && w.current > 0 && ff) tex(this.flow.map, 'flow', 'xoCurrent', () => {
-      const t = u.xoCurrent.value; // (the currents past the square's edge are its edge's)
-      if (t.wrapS !== THREE.ClampToEdgeWrapping) { t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping; t.needsUpdate = true; }
-    });
+    if (this.flow && w.current > 0 && ff) tex(this.flow.map, 'flow', 'xoCurrent', null, true); // (the currents past the square's edge are its edge's)
   }
 
   // How deep the water is under each point (level - ground: heightAt(x, z), glTF), one map per

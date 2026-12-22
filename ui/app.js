@@ -329,8 +329,8 @@ const mapEffects = new MapEffects(viewer.fx, {
 });
 viewer.frameHooks.push(() => mapEffects.tick());
 // Drive (drive.js): the builder's vehicle on the open map, W A S D (Maps' Drive button)
-// (a map coming in: drawn 10 times a second while nothing moves, see Viewer.slowFrames)
-viewer.slowFrames = () => (viewer.mode === 'map' && mapView.loading && !mapView.loading.finished && !mapView.fly.active() && !drive.active ? 100 : 0);
+// (a map or a build coming in: drawn 10 times a second while nothing moves, see Viewer.slowFrames)
+viewer.slowFrames = () => ((viewer.mode === 'map' && mapView.loading && !mapView.loading.finished && !mapView.fly.active() && !drive.active) || (viewer.mode === 'build' && build.loadingNow) ? 100 : 0);
 const drive = new Drive(viewer, {
   build, mapView, item: (path, st) => partStats.item(path, st), firing: () => gunfire.on, cross: gunfire.cross,
   fire: (on) => (on ? gunfire.start() : gunfire.stop()),
@@ -834,11 +834,13 @@ function renderList() {
       const where = elsewhere.map((c) => `<a data-go-cat="${c}">${esc(catLabel(c))} (${state.catHits[c]})</a>`).join(', ');
       msg = tr('Nothing in {cat}{sub}. Found in: {where}', { cat: esc(catLabel(state.cat)), sub: state.sub ? ` (${esc(state.sub)})` : '', where });
     }
+    cardNodes.clear();
     list.innerHTML = `<div class="list-empty">${msg}</div>`;
     return;
   }
   if (state.mode === 'parts') { renderCards(wrap, list); return; }
   state.cardLayout = null;
+  cardNodes.clear();
   const first = Math.max(0, Math.floor(wrap.scrollTop / ROW) - 8);
   const last = Math.min(rows.length, Math.ceil((wrap.scrollTop + wrap.clientHeight) / ROW) + 8);
   let html = '';
@@ -876,21 +878,46 @@ function cardLayout(width) {
   flush();
   return { lines, at, cols, cw, height: Math.max(0, y - CARD.gap + CARD.pad), width };
 }
+// What the list shows now: a card's folder, a line's model or a strip -> { html, el }. A redraw (each
+// step of a scroll, each letter of a search) makes only the ones that are new or read differently.
+const cardNodes = new Map();
 function renderCards(wrap, list) {
   const L = (state.cardLayout = cardLayout(wrap.clientWidth || 300));
   list.style.height = L.height + 'px';
   const top = wrap.scrollTop - 300, bottom = wrap.scrollTop + wrap.clientHeight + 300;
-  let html = '';
+  const want = []; // [what, its HTML], in the order they show
   for (const line of L.lines) {
     if (line.top + line.h < top || line.top > bottom) continue;
-    if (line.kind === 'cards') line.items.forEach((i, k) => { html += cardHtml(state.rows[i], i, CARD.pad + k * (L.cw + CARD.gap), line.top, L.cw); });
+    if (line.kind === 'cards') line.items.forEach((i, k) => want.push(['f|' + state.rows[i].f.dir, cardHtml(state.rows[i], i, CARD.pad + k * (L.cw + CARD.gap), line.top, L.cw)]));
     else {
-      html += `<div class="card-strip" style="left:${CARD.pad}px;top:${line.top}px;width:${L.width - 2 * CARD.pad}px;height:${line.h}px"></div>`;
-      line.items.forEach((i, k) => { html += rowHtml(state.rows[i], i, { top: line.top + 4 + k * ROW, left: CARD.pad + 1, width: L.width - 2 * CARD.pad - 2 }); });
+      want.push(['s|' + state.rows[line.items[0]].path, `<div class="card-strip" style="left:${CARD.pad}px;top:${line.top}px;width:${L.width - 2 * CARD.pad}px;height:${line.h}px"></div>`]);
+      line.items.forEach((i, k) => want.push(['m|' + state.rows[i].path, rowHtml(state.rows[i], i, { top: line.top + 4 + k * ROW, left: CARD.pad + 1, width: L.width - 2 * CARD.pad - 2 })]));
     }
   }
-  list.innerHTML = html;
-  hydrateIcons(list);
+  if (!cardNodes.size) list.textContent = ''; // (what another kind of list left)
+  const keep = new Set(want.map((w) => w[0]));
+  for (const [k, n] of cardNodes) if (!keep.has(k)) { n.el.remove(); cardNodes.delete(k); }
+  let fresh = false, next = list.firstElementChild;
+  for (const [k, html] of want) {
+    const n = cardNodes.get(k);
+    if (n && n.html === html) {
+      if (n.el === next) next = next.nextElementSibling; else list.insertBefore(n.el, next);
+      continue;
+    }
+    const t = document.createElement('template');
+    t.innerHTML = html;
+    const el = t.content.firstElementChild;
+    if (n) { // (the same picture stays: a new one would blink in)
+      const was = n.el.querySelector('img.pic'), pic = el.querySelector('img.pic');
+      if (was && pic && was.src === pic.src) pic.replaceWith(was);
+      if (n.el === next) next = next.nextElementSibling;
+      n.el.remove();
+    }
+    list.insertBefore(el, next);
+    cardNodes.set(k, { html, el });
+    fresh = true;
+  }
+  if (fresh) hydrateIcons(list);
   queueCardPics();
 }
 function cardHtml(r, i, x, y, w) {
@@ -926,25 +953,19 @@ function revealRow(i) {
 
 // The cards' pictures: each part pictured once as built (viewer.thumbnail), while its card is on
 // screen, one at a time; kept in the browser's storage between runs (per game version).
-const cardPics = new Map(); // key -> data URL ('' : nothing to picture)
+const cardPics = new Map(); // key -> its picture's address, a blob's ('' : nothing to picture)
 const PIC = 300; // its size (px, square: drawn at twice that, cut to the part, shrunk to fit it)
 const picKey = (path) => `5|${state.gameVer || ''}|${path}`; // (4: the look matched to the game's cards; 5: wheels at their height)
-// the picture cut to the part (its clear margins off, a little room left), so it fills the card
-async function trimPic(url) {
-  if (!url) return url;
-  const img = await new Promise((ok, no) => { const i = new Image(); i.onload = () => ok(i); i.onerror = no; i.src = url; });
-  const c = document.createElement('canvas');
-  c.width = img.width;
-  c.height = img.height;
-  const g = c.getContext('2d', { willReadFrequently: true });
-  g.drawImage(img, 0, 0);
-  const d = g.getImageData(0, 0, c.width, c.height).data;
+const asPng = (canvas) => new Promise((ok, no) => canvas.toBlob((b) => (b ? ok(b) : no(new Error('no picture'))), 'image/png')); // (made off the page's thread)
+// the picture (a canvas) cut to the part (its clear margins off, a little room left), so it fills the card: a PNG
+async function trimPic(c) {
+  const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
   let x0 = c.width, y0 = c.height, x1 = -1, y1 = -1;
   for (let y = 0; y < c.height; y++) for (let x = 0; x < c.width; x++) {
     if (d[(y * c.width + x) * 4 + 3] <= 12) continue;
     if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
   }
-  if (x1 < 0) return url;
+  if (x1 < 0) return asPng(c);
   const pad = 4, w = x1 - x0 + 1 + 2 * pad, h = y1 - y0 + 1 + 2 * pad;
   let src = document.createElement('canvas');
   src.width = w;
@@ -967,7 +988,7 @@ async function trimPic(url) {
   const og = o.getContext('2d');
   og.imageSmoothingQuality = 'high';
   og.drawImage(src, 0, 0, o.width, o.height);
-  return o.toDataURL('image/png');
+  return asPng(o);
 }
 const picStore = (() => {
   let db = null;
@@ -995,32 +1016,47 @@ function queueCardPics() {
 }
 async function runCardPics() {
   picRunning = true;
+  const missing = new Set(); // (not in the storage: to be made)
   try {
     while (picJobs.length && state.view !== 'map') {
+      // the stored ones on screen first, all at once: none waits behind one being made
+      const ask = picJobs.filter((p) => !missing.has(picKey(p)) && !cardPics.has(picKey(p)));
+      if (ask.length) {
+        await Promise.all(ask.map(async (path) => {
+          const key = picKey(path), pic = await picStore.get(key);
+          if (pic === null) missing.add(key);
+          else showCardPic(path, key, typeof pic === 'string' && pic ? await (await fetch(pic)).blob() : pic); // (a string: stored as a data URL before)
+        }));
+        continue; // (the list may have moved on)
+      }
       const path = picJobs.shift(), key = picKey(path);
       if (cardPics.has(key)) continue;
-      let url = await picStore.get(key);
-      if (url === null) {
-        try { url = await viewer.iconPicture(await getInfo(path), { size: PIC, texMax: 1024 }); if (url) url = await trimPic(url); } catch { url = ''; }
-        if (url === null) continue; // (its textures still loading: asked again when it is on screen)
-        picStore.put(key, url || '');
-      }
-      cardPics.set(key, url || '');
-      if (cardPics.size > 800) for (const k of [...cardPics.keys()].slice(0, 200)) cardPics.delete(k); // (the oldest go: kept in storage)
-      if (url) for (const el of $('list').querySelectorAll('.card')) {
-        if (state.rows[+el.dataset.i]?.f?.main !== path) continue;
-        const ph = el.querySelector('.pic.ph');
-        if (!ph) continue;
-        const img = new Image();
-        img.className = 'pic';
-        img.alt = '';
-        img.draggable = false;
-        img.src = url;
-        ph.replaceWith(img);
-      }
+      let pic;
+      try { pic = await viewer.iconPicture(await getInfo(path), { size: PIC, texMax: 1024, canvas: true }); if (pic) pic = await trimPic(pic); } catch { pic = ''; }
+      if (pic === null) continue; // (its textures still loading: asked again when it is on screen)
+      picStore.put(key, pic || '');
+      showCardPic(path, key, pic);
     }
   } finally {
     picRunning = false;
+  }
+}
+function showCardPic(path, key, pic) {
+  if (cardPics.has(key)) return;
+  const url = pic ? URL.createObjectURL(pic) : '';
+  cardPics.set(key, url);
+  if (cardPics.size > 800) for (const k of [...cardPics.keys()].slice(0, 200)) { URL.revokeObjectURL(cardPics.get(k)); cardPics.delete(k); } // (the oldest go: kept in storage)
+  if (!url) return;
+  for (const el of $('list').querySelectorAll('.card')) {
+    if (state.rows[+el.dataset.i]?.f?.main !== path) continue;
+    const ph = el.querySelector('.pic.ph');
+    if (!ph) continue;
+    const img = new Image();
+    img.className = 'pic';
+    img.alt = '';
+    img.draggable = false;
+    img.src = url;
+    ph.replaceWith(img);
   }
 }
 

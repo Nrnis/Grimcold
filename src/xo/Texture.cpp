@@ -155,9 +155,9 @@ namespace {
 const uint8_t *levelBytes(const Texture &t, const MipLevel &m) {
     if (!m.inTfd)
         return static_cast<size_t>(m.offset) + m.size <= t.tfh.size() ? t.tfh.data() + m.offset : nullptr;
-    if (!t.hasTfd || m.offset < t.tfdOffset || m.offset - t.tfdOffset + m.size > t.tfd.size())
+    if (!t.hasTfd || m.offset < t.tfdOffset || m.offset - t.tfdOffset + m.size > t.tfd.size() - t.tfdFront)
         return nullptr;
-    return t.tfd.data() + (m.offset - t.tfdOffset);
+    return t.tfd.data() + t.tfdFront + (m.offset - t.tfdOffset);
 }
 } // namespace
 
@@ -234,7 +234,7 @@ bool loadTextureHeader(const GameData &gd, std::string_view base, Texture &t, st
     return true;
 }
 
-bool loadTextureLevels(const GameData &gd, Texture &t, int from, int to, std::string *err) {
+bool loadTextureLevels(const GameData &gd, Texture &t, int from, int to, std::string *err, size_t front) {
     uint64_t lo = UINT64_MAX, hi = 0;
     const std::vector<MipLevel> &all = t.info.layers > 1 ? t.info.layerLevels : t.info.levels; // (every layer of those levels)
     for (int lv = std::max(from, 0); lv <= to && lv < static_cast<int>(t.info.levels.size()); ++lv)
@@ -253,8 +253,9 @@ bool loadTextureLevels(const GameData &gd, Texture &t, int from, int to, std::st
     hi = std::min<uint64_t>(hi, e->size);
     if (lo >= hi)
         return true;
-    t.hasTfd = gd.readRange(*e, lo, hi - lo, t.tfd, err);
+    t.hasTfd = gd.readRange(*e, lo, hi - lo, t.tfd, err, front);
     t.tfdOffset = t.hasTfd ? lo : 0;
+    t.tfdFront = t.hasTfd ? front : 0;
     return t.hasTfd;
 }
 

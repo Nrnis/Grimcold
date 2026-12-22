@@ -12,6 +12,9 @@ namespace xo {
 namespace {
 
 using FnDecompress = size_t (*)(void *, size_t, const void *, size_t);
+using FnCreateCtx = void *(*)();
+using FnFreeCtx = size_t (*)(void *);
+using FnDecompressCtx = size_t (*)(void *, void *, size_t, const void *, size_t);
 using FnIsError = unsigned (*)(size_t);
 using FnErrorName = const char *(*)(size_t);
 using FnVersion = const char *(*)();
@@ -19,6 +22,9 @@ using FnVersion = const char *(*)();
 struct Api {
     HMODULE dll = nullptr;
     FnDecompress decompress = nullptr;
+    FnCreateCtx createCtx = nullptr; // (these three together, or none: decompress then)
+    FnFreeCtx freeCtx = nullptr;
+    FnDecompressCtx decompressCtx = nullptr;
     FnIsError isError = nullptr;
     FnErrorName errorName = nullptr;
     FnVersion version = nullptr;
@@ -53,6 +59,11 @@ void loadOnce() {
     }
     a.decompress = reinterpret_cast<FnDecompress>(GetProcAddress(a.dll, "ZSTD_decompress"));
     a.isError = reinterpret_cast<FnIsError>(GetProcAddress(a.dll, "ZSTD_isError"));
+    a.createCtx = reinterpret_cast<FnCreateCtx>(GetProcAddress(a.dll, "ZSTD_createDCtx"));
+    a.freeCtx = reinterpret_cast<FnFreeCtx>(GetProcAddress(a.dll, "ZSTD_freeDCtx"));
+    a.decompressCtx = reinterpret_cast<FnDecompressCtx>(GetProcAddress(a.dll, "ZSTD_decompressDCtx"));
+    if (!a.createCtx || !a.freeCtx || !a.decompressCtx)
+        a.createCtx = nullptr;
     a.errorName = reinterpret_cast<FnErrorName>(GetProcAddress(a.dll, "ZSTD_getErrorName"));
     a.version = reinterpret_cast<FnVersion>(GetProcAddress(a.dll, "ZSTD_versionString"));
     if (!a.decompress || !a.isError) {
@@ -62,6 +73,15 @@ void loadOnce() {
         a.decompress = nullptr;
     }
 }
+
+// A thread's own decompression context, made once for all it unpacks (a frame needs one of 95 KB).
+struct Ctx {
+    void *p = nullptr;
+    ~Ctx() {
+        if (p)
+            api().freeCtx(p);
+    }
+};
 
 } // namespace
 
@@ -80,7 +100,10 @@ size_t zstdDecompress(void *dst, size_t dstCap, const void *src, size_t srcSize,
     if (!zstdLoad(err))
         return SIZE_MAX;
     const Api &a = api();
-    const size_t r = a.decompress(dst, dstCap, src, srcSize);
+    thread_local Ctx ctx;
+    if (!ctx.p && a.createCtx)
+        ctx.p = a.createCtx();
+    const size_t r = ctx.p ? a.decompressCtx(ctx.p, dst, dstCap, src, srcSize) : a.decompress(dst, dstCap, src, srcSize);
     if (a.isError(r)) {
         if (err)
             *err = std::string("zstd: ") + (a.errorName ? a.errorName(r) : "error");

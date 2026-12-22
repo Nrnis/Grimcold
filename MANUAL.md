@@ -1088,6 +1088,7 @@ node tools\e2e_support.mjs             Donations and Bug report: the pages, the 
 node tools\e2e_reports.mjs             the reports' hard cases: every kind of crash (access violation, stack overflow, uncaught C++ exception, abort, invalid parameter, pure call), the page's and the GPU process crashing, names taken out in every spelling, the log rotating, the server down / failing / busy, 20 a day, 10 crashes kept, automatic reports at the next start
 node tools\e2e_warmup.mjs              Maps' shaders built ahead: a map's shader recipes kept, built in the garage while idle after a restart (none while the mouse moves), the map then asking for none that was not
 node tools\e2e_all.mjs                 all 24 suites in turn, summed up
+node tools\bench.mjs [--only s,...] [--runs n] [--build f.xobuild] [--compare dir]   how long starting, opening parts, scrolling, building, maps and exports take, against an earlier run's results
 node tools\fxcheck.mjs [filter] [--list n]   read every particle effect and play the one-shot ones: how well the space they fill matches the bounds the game stored
 node tools\gunsweep.mjs [filter] [--json f]  fire every gun of the game once at the target: effects, round models and sounds found, rounds landing, hits on it, page errors
 build\xotest.exe sounds [substring] | sound <name> <out.ogg> | soundscan   the sound banks' samples; one as Ogg Vorbis; every one converted and its Ogg pages checked

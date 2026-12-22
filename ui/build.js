@@ -415,10 +415,22 @@ export class Build {
   // ---- instances -------------------------------------------------------------------------------
   // st: a wheel's steering version (same model, other stats: "Array ST").
   // paint: its own paint (normPaint), or none (the vehicle's shows on it).
-  async createInstance({ path, skin = '', position = [0, 0, 0], quaternion = [0, 0, 0, 1], mirrored = false, st = false, id = null, paint = null, stickers = null }) {
+  // A part made ready off screen: its model, its hulls, and its shaders built side by side on the GPU
+  // process's threads (drawn before they were, each held the view still for up to 2 s). For createInstance.
+  async makePart({ path, skin = '', paint = null }) {
     const own = paint ? normPaint(paint) : null;
     const [info, phys] = await Promise.all([this.getInfo(path, skin), physShapes(path)]);
     const group = await this.v.makeModel(info, 0, { texMax: this.texMax, paint: own ?? this.paint });
+    await this.shadersOf(group);
+    return { own, info, phys, group };
+  }
+
+  // Resolves once the shaders a model draws with are built (or after 5 s: built when it is drawn, then).
+  shadersOf(group) { return Promise.race([this.v.prepare(group), new Promise((res) => setTimeout(res, 5000))]); }
+
+  // made: the part from makePart() when it was asked for ahead (load())
+  async createInstance({ path, skin = '', position = [0, 0, 0], quaternion = [0, 0, 0, 1], mirrored = false, st = false, id = null, paint = null, stickers = null }, made = null) {
+    const { own, info, phys, group } = await (made || this.makePart({ path, skin, paint }));
     const inst = { id: id ?? this.nextId++, path: info.path, skin: info.skin, info, group, mirrored: !!mirrored, st: !!st, phys, paint: own };
     if (id != null) this.nextId = Math.max(this.nextId, id + 1);
     group.position.fromArray(position);
@@ -597,6 +609,7 @@ export class Build {
       const [info, phys] = await Promise.all([this.getInfo(path, skin), physShapes(path)]);
       const ghost = await this.v.makeModel(info, 0, { texMax: this.texMax, ghost: true, paint: own ?? this.paint });
       ghost.userData.phys = phys;
+      await this.shadersOf(ghost);
       if (token !== this.placeToken) { this.v.disposeModel(ghost); return; }
       const moving = moveId != null ? this.get(moveId) : null;
       const twinInst = moving && twinId != null ? this.get(twinId) : null;
@@ -1895,6 +1908,7 @@ export class Build {
     }
     if (this.sel.length) this.showSelection();
     this.refreshWorld();
+    this.warmGhosts();
     this.onChange();
   }
 
@@ -2001,17 +2015,20 @@ export class Build {
       this.name = data.name || 'My build';
       this.loadPaint(data);
       const failed = [];
+      const ahead = this.partsAhead((data.parts || []).map((p) => ({ path: p.path, skin: p.skin || '', paint: p.paint })));
       let k = 0;
-      for (const p of data.parts || []) {
-        try {
-          const inst = await this.createInstance({ path: p.path, skin: p.skin || '', position: p.position, quaternion: p.rotation || p.quaternion, mirrored: p.mirrored, st: p.st, paint: p.paint, stickers: p.stickers });
-          if (gen !== this.loadGen) { this.removeInstance(inst); return null; }
-        } catch (e) {
-          if (gen !== this.loadGen) return null;
-          failed.push({ part: p, error: e.message });
+      try {
+        for (const p of data.parts || []) {
+          try {
+            const inst = await this.createInstance({ path: p.path, skin: p.skin || '', position: p.position, quaternion: p.rotation || p.quaternion, mirrored: p.mirrored, st: p.st, paint: p.paint, stickers: p.stickers }, ahead.take(k));
+            if (gen !== this.loadGen) { this.removeInstance(inst); return null; }
+          } catch (e) {
+            if (gen !== this.loadGen) return null;
+            failed.push({ part: p, error: e.message });
+          }
+          onProgress?.(++k, data.parts.length);
         }
-        onProgress?.(++k, data.parts.length);
-      }
+      } finally { ahead.drop(); }
       this.unloaded = failed.map((f) => f.part);
       this.history = [];
       this.future = [];
@@ -2020,6 +2037,43 @@ export class Build {
     } finally {
       if (gen === this.loadGen) this.loadingNow = false;
     }
+  }
+
+  // Parts made ahead of their turn, AHEAD of them at a time (they still go on the vehicle in order):
+  // take(k): the k-th one's makePart(); drop(): those not taken (the load stopped) go again.
+  partsAhead(list) {
+    const AHEAD = 12, jobs = [];
+    let taken = 0;
+    const start = (upTo) => {
+      while (jobs.length < Math.min(upTo, list.length)) {
+        const job = this.makePart(list[jobs.length]);
+        job.catch(() => {}); // (told in its turn)
+        jobs.push(job);
+      }
+    };
+    return {
+      take: (k) => { taken = k + 1; start(taken + AHEAD); return jobs[k]; },
+      drop: () => { for (const job of jobs.splice(taken)) job.then((m) => this.v.disposeModel(m.group), () => {}); },
+    };
+  }
+
+  // A held part is see-through, and that takes shaders of its own: built ahead while nothing else goes
+  // on, one for each look on the vehicle, so the first part picked up does not hold the view still.
+  warmGhosts() {
+    clearTimeout(this.ghostTimer);
+    this.ghostTimer = setTimeout(() => {
+      if (this.v.mode !== 'build') return; // (onModeChanged asks again)
+      if (this.placing || this.busy || this.loadingNow) { this.warmGhosts(); return; }
+      const R = this.v.renderer, looks = (this.ghostLooks ||= new Map()), fresh = [];
+      for (const inst of this.instances) for (const mesh of inst.group.children) {
+        const m = mesh.isMesh ? mesh.material : null, x = m?.userData.xo, look = m && R.properties.get(m).currentProgram?.cacheKey;
+        if (!look || !x?.info || x.lamp || looks.has(look)) continue; // (a glow piece is see-through already)
+        const ghost = this.v.makeMaterial(x.info, x.hasTangent, { texMax: x.texMax, ghost: true });
+        looks.set(look, ghost); // (kept: three lets go of a shader with its last material)
+        fresh.push(new THREE.Mesh(mesh.geometry, ghost));
+      }
+      if (fresh.length) this.v.prepare(fresh);
+    }, 300);
   }
 
   // The vehicle's paint of a build file (also one without parts). An old build's { color, amount } is a
@@ -2062,6 +2116,7 @@ export class Build {
     this.updateOutlines(); // (the selection's outline is the builder's only)
     this.symPlane.visible = on && this.symmetry;
     if (on) this.updateWheelMarks(); // (a build restored while the 3D Viewer was open has none yet)
+    if (on && this.instances.length) this.warmGhosts();
     if (!on) { // nothing of the builder's pointer work survives a switch to the 3D Viewer
       this.cancelPlacing();
       this.hover(null);

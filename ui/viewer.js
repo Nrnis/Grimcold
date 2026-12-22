@@ -18,6 +18,7 @@ import { FxView } from './fxview.js';
 import { Sounds } from './sound.js';
 import { hitSound, boomSound } from './soundmap.js';
 import { normPaint, paintKey, FINISHES } from './paints.js';
+import { bigBuf, letGo, dropPixels } from './shared.js';
 
 const DATA = 'https://xo.data';
 const TARGET = 'assets/props/bootcamp/bootcamp_target/bootcamp_target_plate.mdl'; // (the training ground's: shots land on it)
@@ -1336,19 +1337,21 @@ export class Viewer {
     });
   }
 
-  acquireTexture(base, role, max) {
+  // clamp: its edges held instead of repeated (another texture to the graphics card, so asked for here)
+  acquireTexture(base, role, max, clamp = false) {
     const rep = this.replace.get(base);
-    const key = `${rep ? 'img:' + rep.id : 'tex:' + base}|${role}|${max || 0}`;
+    const key = `${rep ? 'img:' + rep.id : 'tex:' + base}|${role}|${max || 0}${clamp ? '|clamp' : ''}`;
     return this.tex.get(key, async (entry) => {
-      const t = await this.fetchTexture(base, role, rep, max);
+      const t = await this.fetchTexture(base, role, rep, max, clamp);
       entry.size = t.bytes;
       return t;
     });
   }
 
-  async fetchTexture(base, role, rep, max) {
+  async fetchTexture(base, role, rep, max, clamp = false) {
     const color = role === 'albedo' || role === 'albedo2' || role === 'emissive';
-    let tex, head, bytes = 0;
+    let tex, head, buf = null, bytes = 0;
+    const decoded = async (url) => { letGo(buf); buf = await bigBuf(url); return parseXorg(buf); };
     const cpu = (img) => {
       const t = new THREE.DataTexture(img.data, img.w, img.h, THREE.RGBAFormat, THREE.UnsignedByteType);
       t.generateMipmaps = true;
@@ -1357,11 +1360,12 @@ export class Viewer {
       return t;
     };
     if (rep) {
-      const img = parseXorg(await fetchBuf(`${DATA}/rgba?image=${encodeURIComponent(rep.id)}${max ? '&max=' + max : ''}`));
+      const img = await decoded(`${DATA}/rgba?image=${encodeURIComponent(rep.id)}${max ? '&max=' + max : ''}`);
       tex = cpu(img);
       head = { width: img.w, height: img.h, format: 'RGBA8', layout: 'RGB', replaced: true };
     } else {
-      head = parseXotx(await fetchBuf(`${DATA}/tex?base=${encodeURIComponent(base)}${role === 'normal' ? '&layout=1' : ''}${max ? '&max=' + max : ''}`));
+      buf = await bigBuf(`${DATA}/tex?base=${encodeURIComponent(base)}${role === 'normal' ? '&layout=1' : ''}${max ? '&max=' + max : ''}`);
+      head = parseXotx(buf);
       const f = FORMATS[head.format];
       const blockOk = head.width % 4 === 0 && head.height % 4 === 0; // WebGL wants whole BC blocks on the top level
       const srgbOk = !color || f?.ext !== 's3tc' || this.support.s3tcSrgb; // sRGB BC1-3 needs its own extension
@@ -1369,7 +1373,7 @@ export class Viewer {
       // RED_RGTC1, finds nothing and leaves the texture empty (tree leaf masks are BC4)
       const threeOk = head.format !== 'BC4';
       if (f && (!this.support[f.ext] || !blockOk || !srgbOk || !threeOk)) {
-        tex = cpu(parseXorg(await fetchBuf(`${DATA}/rgba?base=${encodeURIComponent(base)}${max ? '&max=' + max : ''}`)));
+        tex = cpu(await decoded(`${DATA}/rgba?base=${encodeURIComponent(base)}${max ? '&max=' + max : ''}`));
       } else if (f) {
         tex = new THREE.CompressedTexture(head.mipmaps, head.width, head.height, f.fmt, THREE.UnsignedByteType);
         tex.minFilter = head.mipmaps.length > 1 ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter;
@@ -1379,16 +1383,17 @@ export class Viewer {
         if (head.mipmaps.length > 1) { tex.mipmaps = head.mipmaps; tex.minFilter = THREE.LinearMipmapLinearFilter; } else { tex.minFilter = THREE.LinearFilter; }
         bytes = head.mipmaps.reduce((a, m) => a + m.data.byteLength, 0);
       } else { // formats the GPU path does not take (BC6H sky panoramas, a light mask): decoded by the host
-        tex = cpu(parseXorg(await fetchBuf(`${DATA}/rgba?base=${encodeURIComponent(base)}${max ? '&max=' + max : ''}`)));
+        tex = cpu(await decoded(`${DATA}/rgba?base=${encodeURIComponent(base)}${max ? '&max=' + max : ''}`));
       }
     }
     tex.name = base;
     tex.flipY = false;
-    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.wrapS = tex.wrapT = clamp ? THREE.ClampToEdgeWrapping : THREE.RepeatWrapping;
     tex.magFilter = THREE.LinearFilter;
     tex.anisotropy = Math.min(8, this.support.anisotropy);
     tex.colorSpace = color ? THREE.SRGBColorSpace : THREE.NoColorSpace;
     tex.needsUpdate = true;
+    dropPixels(tex, buf);
     return { tex, head, bytes };
   }
 
@@ -3030,14 +3035,15 @@ export class Viewer {
   // behind on its edges), from above and in front to the left, framed tight on its box, with its
   // full textures, drawn at twice the size it is kept at (then cut to the part and shrunk: sharp),
   // graded like the game's. Not the view's light: a dim map or a moody background would dull every
-  // card. PNG data URL ('' nothing to picture, null not ready yet: its textures still loading).
+  // card. PNG data URL, or the canvas itself (canvas: true); '' nothing to picture, null not ready yet
+  // (its textures still loading).
   iconPicture(info, opts) {
     const job = (this.iconJob || Promise.resolve()).then(() => this.drawIconPicture(info, opts));
     this.iconJob = job.catch(() => {}); // (one at a time: the studio holds one part)
     return job;
   }
 
-  async drawIconPicture(info, { size = 300, texMax = 1024 } = {}) {
+  async drawIconPicture(info, { size = 300, texMax = 1024, canvas = false } = {}) {
     const g = await this.makeModel(info, 0, { texMax });
     const st = (this.iconStudio ||= this.makeIconStudio());
     try {
@@ -3111,7 +3117,7 @@ export class Viewer {
         const og = out.getContext('2d', { willReadFrequently: !!L.grade });
         og.drawImage(Rr.domElement, 0, Rr.getDrawingBufferSize(new THREE.Vector2()).y - px, px, px, 0, 0, px, px);
         if (L.grade) Viewer.gradePicture(og, px, L.grade);
-        return out.toDataURL('image/png');
+        return canvas ? out : out.toDataURL('image/png');
       } finally {
         Rr.toneMappingExposure = exposure;
         this.metal.value = metal;

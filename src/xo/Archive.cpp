@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <mutex>
 
 namespace xo {
@@ -323,78 +324,15 @@ bool GameData::read(std::string_view name, std::vector<uint8_t> &out, std::strin
     return read(*e, out, err);
 }
 
-bool GameData::read(const Entry &e, std::vector<uint8_t> &out, std::string *err) const {
-    auto fail = [&](const std::string &m) {
-        if (err)
-            *err = e.name + ": " + m;
-        return false;
-    };
-    if (e.pack >= packs_.size())
-        return fail("bad pack");
-    const Pack &pk = packs_[e.pack];
-    if (e.size > (1ull << 31))
-        return fail("implausible file size");
-    out.resize(static_cast<size_t>(e.size));
-    if (e.size == 0)
-        return true;
-    HANDLE h = CreateFileW(pk.grpPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (h == INVALID_HANDLE_VALUE)
-        return fail("cannot open " + utf8(pk.grpPath.filename()));
-    if (!sameGrp(h, pk)) {
-        CloseHandle(h);
-        return fail(utf8(pk.grpPath.filename()) + " changed since it was read (the game updated?): reload the game folder (the ⟳ button)");
-    }
-    uint64_t pos = pk.dataOffset + e.offset;
-    size_t done = 0;
-    uint32_t k = e.firstChunk;
-    std::vector<uint8_t> packed;
-    bool ok = true;
-    std::string msg;
-    while (done < out.size()) {
-        const size_t want = std::min<size_t>(pk.chunkSize, out.size() - done);
-        if (k >= pk.chunks.size()) {
-            ok = false;
-            msg = "chunk table overrun";
-            break;
-        }
-        const uint32_t cs = pk.chunks[k++];
-        if (cs == 0) {
-            if (!readAt(h, pos, out.data() + done, want)) {
-                ok = false;
-                msg = "read error (raw chunk)";
-                break;
-            }
-            pos += want;
-        } else {
-            packed.resize(cs);
-            if (!readAt(h, pos, packed.data(), cs)) {
-                ok = false;
-                msg = "read error";
-                break;
-            }
-            pos += cs;
-            std::string zerr;
-            if (zstdDecompress(out.data() + done, want, packed.data(), cs, &zerr) != want) {
-                ok = false;
-                msg = zerr.empty() ? "chunk size mismatch" : zerr;
-                break;
-            }
-        }
-        done += want;
-    }
-    CloseHandle(h);
-    if (!ok)
-        return fail(msg + " (if the game just updated, reload the game folder)");
-    return true;
-}
+bool GameData::read(const Entry &e, std::vector<uint8_t> &out, std::string *err) const { return readRange(e, 0, e.size, out, err); }
 
 uint64_t GameData::newId() {
     static std::atomic<uint64_t> next{1};
     return next++;
 }
 
-bool GameData::readRange(const Entry &e, uint64_t offset, uint64_t size, std::vector<uint8_t> &out, std::string *err) const {
+// front: bytes kept free at the start of out (the range follows them)
+bool GameData::readRange(const Entry &e, uint64_t offset, uint64_t size, std::vector<uint8_t> &out, std::string *err, size_t front) const {
     auto fail = [&](const std::string &m) {
         if (err)
             *err = e.name + ": " + m;
@@ -406,8 +344,8 @@ bool GameData::readRange(const Entry &e, uint64_t offset, uint64_t size, std::ve
     if (offset > e.size || size > e.size - offset)
         return fail("range outside the file");
     if (size > (1ull << 31))
-        return fail("implausible range");
-    out.resize(static_cast<size_t>(size));
+        return fail(offset || size != e.size ? "implausible range" : "implausible file size");
+    out.resize(front + static_cast<size_t>(size));
     if (size == 0)
         return true;
     const uint64_t cs = pk.chunkSize;
@@ -429,37 +367,72 @@ bool GameData::readRange(const Entry &e, uint64_t offset, uint64_t size, std::ve
         CloseHandle(h);
         return fail(utf8(pk.grpPath.filename()) + " changed since it was read (the game updated?): reload the game folder (the ⟳ button)");
     }
-    std::vector<uint8_t> chunk(static_cast<size_t>(cs)), packed;
-    bool ok = true;
+    // The chunks lie one after another: their stored bytes are read a few MB in one go (into a
+    // buffer each thread keeps) and unpacked straight to where they belong, a big file's on a few threads.
+    struct Chunk {
+        uint64_t start;  // where it begins in the file
+        size_t want, at; // its bytes; where its stored ones begin in the buffer
+        uint32_t stored; // 0: kept as it is
+    };
+    std::vector<Chunk> batch;
+    thread_local std::unique_ptr<uint8_t[]> packed;
+    thread_local size_t packedSize = 0;
+    std::atomic<bool> ok{true};
     std::string msg;
-    for (uint64_t c = c0; c <= c1 && ok; ++c) {
-        const uint64_t k = e.firstChunk + c, start = c * cs;
-        if (k >= pk.chunks.size()) {
-            ok = false;
-            msg = "chunk table overrun";
+    std::mutex msgMu;
+    const auto failed = [&](const std::string &m) {
+        std::lock_guard lk(msgMu);
+        if (ok.exchange(false))
+            msg = m;
+    };
+    for (uint64_t c = c0; c <= c1 && ok;) {
+        batch.clear();
+        size_t bytes = 0;
+        for (; c <= c1 && bytes < (3u << 20); ++c) {
+            const uint64_t k = e.firstChunk + c, start = c * cs;
+            if (k >= pk.chunks.size()) {
+                failed("chunk table overrun");
+                break;
+            }
+            const size_t want = static_cast<size_t>(std::min<uint64_t>(cs, e.size - start));
+            batch.push_back({start, want, bytes, pk.chunks[k]});
+            bytes += pk.chunks[k] ? pk.chunks[k] : want;
+        }
+        if (!ok)
+            break;
+        if (bytes > packedSize) {
+            packed = std::make_unique_for_overwrite<uint8_t[]>(bytes);
+            packedSize = bytes;
+        }
+        if (!readAt(h, pos, packed.get(), bytes)) {
+            failed("read error");
             break;
         }
-        const size_t want = static_cast<size_t>(std::min<uint64_t>(cs, e.size - start));
-        const uint32_t stored = pk.chunks[k];
-        if (stored == 0) {
-            ok = readAt(h, pos, chunk.data(), want);
-            msg = "read error (raw chunk)";
-            pos += want;
-        } else {
-            packed.resize(stored);
-            ok = readAt(h, pos, packed.data(), stored);
-            msg = "read error";
-            pos += stored;
-            std::string zerr;
-            if (ok && zstdDecompress(chunk.data(), want, packed.data(), stored, &zerr) != want) {
-                ok = false;
-                msg = zerr.empty() ? "chunk size mismatch" : zerr;
+        pos += bytes;
+        const uint8_t *const stored = packed.get(); // (this thread's, for the others too)
+        parallelFor(batch.size(), [&, stored](size_t i) {
+            if (!ok)
+                return;
+            const Chunk &b = batch[i];
+            const uint8_t *src = stored + b.at;
+            const uint64_t from = std::max(b.start, offset), to = std::min<uint64_t>(b.start + b.want, offset + size);
+            uint8_t *dst = out.data() + front + (from - offset);
+            if (!b.stored) {
+                std::memcpy(dst, src + (from - b.start), static_cast<size_t>(to - from));
+                return;
             }
-        }
-        if (ok) {
-            const uint64_t a = std::max(start, offset), b = std::min<uint64_t>(start + want, offset + size);
-            std::memcpy(out.data() + (a - offset), chunk.data() + (a - start), static_cast<size_t>(b - a));
-        }
+            std::string zerr;
+            if (from == b.start && to == b.start + b.want) {
+                if (zstdDecompress(dst, b.want, src, b.stored, &zerr) != b.want)
+                    failed(zerr.empty() ? "chunk size mismatch" : zerr);
+                return;
+            }
+            std::vector<uint8_t> whole(b.want); // (only part of it is wanted)
+            if (zstdDecompress(whole.data(), b.want, src, b.stored, &zerr) != b.want)
+                failed(zerr.empty() ? "chunk size mismatch" : zerr);
+            else
+                std::memcpy(dst, whole.data() + (from - b.start), static_cast<size_t>(to - from));
+        }, bytes >= (1u << 20) ? 4 : 1);
     }
     CloseHandle(h);
     if (!ok)

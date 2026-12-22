@@ -127,15 +127,17 @@ class Pool {
             std::lock_guard lk(mu_);
             stop_ = true;
             q_.clear(); // work still queued when the app closes is dropped
+            first_.clear();
         }
         cv_.notify_all();
         for (auto &t : threads_)
             t.join();
     }
-    void submit(std::function<void()> fn) {
+    // first: ahead of the work that waits (behind the others that went first)
+    void submit(std::function<void()> fn, bool first = false) {
         {
             std::lock_guard lk(mu_);
-            q_.push_back(std::move(fn));
+            (first ? first_ : q_).push_back(std::move(fn));
         }
         cv_.notify_one();
     }
@@ -147,11 +149,12 @@ class Pool {
             std::function<void()> fn;
             {
                 std::unique_lock lk(mu_);
-                cv_.wait(lk, [&] { return stop_ || !q_.empty(); });
+                cv_.wait(lk, [&] { return stop_ || !q_.empty() || !first_.empty(); });
                 if (stop_)
                     break;
-                fn = std::move(q_.front());
-                q_.pop_front();
+                auto &q = first_.empty() ? q_ : first_;
+                fn = std::move(q.front());
+                q.pop_front();
             }
             try {
                 fn();
@@ -161,7 +164,7 @@ class Pool {
         CoUninitialize();
     }
     std::vector<std::thread> threads_;
-    std::deque<std::function<void()>> q_;
+    std::deque<std::function<void()>> q_, first_;
     std::mutex mu_;
     std::condition_variable cv_;
     bool stop_ = false;
@@ -834,26 +837,42 @@ Response serveTextureRaw(const xo::GameData &gd, const std::map<std::string, std
     while (maxSide && first + 1 < count && std::max(t.info.levels[first].width, t.info.levels[first].height) > maxSide)
         ++first;
     std::string tfdErr;
-    xo::loadTextureLevels(gd, t, first, count - 1, &tfdErr); // (levels it cannot read stay unavailable)
+    // The .tfd's bytes are unpacked behind room for the head (kHead), and are the answer as they are; the
+    // .tfh's small levels go after them. (Copied twice, that took as long as reading and unpacking them.)
+    constexpr size_t kHead = 4096;
+    {
+        size_t all = kHead + 64;
+        for (int lv = first; lv < count; ++lv)
+            all += t.info.levels[lv].size + 16;
+        if (t.info.layers == 1)
+            t.tfd.reserve(all);
+    }
+    xo::loadTextureLevels(gd, t, first, count - 1, &tfdErr, kHead); // (levels it cannot read stay unavailable)
     first = availableLevel(t, first);
     if (first < 0)
         return errorResponse(404, t.base + ": no mip level is available" + (tfdErr.empty() ? std::string() : " (" + tfdErr + ")"));
     ujson::Value levels = ujson::Value::array();
-    std::vector<uint8_t> data;
+    std::vector<uint8_t> tail; // (the levels kept in the .tfh)
+    const bool whole = t.hasTfd && t.info.layers == 1; // (of an array only its first layer goes: copied)
+    const size_t big = whole ? (t.tfd.size() - kHead + 15) & ~size_t{15} : 0;
     for (size_t lv = first; lv < t.info.levels.size(); ++lv) {
         const uint8_t *p;
-        size_t n;
+        size_t n, at;
         if (!t.levelData(static_cast<int>(lv), p, n))
             break;
-        while (data.size() % 16)
-            data.push_back(0);
+        if (whole && p >= t.tfd.data() && p < t.tfd.data() + t.tfd.size()) {
+            at = static_cast<size_t>(p - t.tfd.data()) - kHead;
+        } else {
+            tail.resize((tail.size() + 15) & ~size_t{15});
+            at = big + tail.size();
+            tail.insert(tail.end(), p, p + n);
+        }
         ujson::Value l = ujson::Value::object();
         l.set("w", static_cast<double>(t.info.levels[lv].width));
         l.set("h", static_cast<double>(t.info.levels[lv].height));
-        l.set("offset", static_cast<double>(data.size()));
+        l.set("offset", static_cast<double>(at));
         l.set("size", static_cast<double>(n));
         levels.push(std::move(l));
-        data.insert(data.end(), p, p + n);
     }
     ujson::Value head = ujson::Value::object();
     head.set("width", static_cast<double>(t.info.levels[first].width));
@@ -874,15 +893,20 @@ Response serveTextureRaw(const xo::GameData &gd, const std::map<std::string, std
         }
         head.set("layout", layout);
     }
-    const std::string js = head.dump();
+    std::string js = head.dump();
+    if (js.size() > kHead - 8)
+        return errorResponse(500, t.base + ": too many mip levels"); // (16 of them take 1.2 KB)
+    js.resize(kHead - 8, ' ');
     Response r;
-    r.body = {'X', 'O', 'T', 'X'};
+    if (!whole)
+        t.tfd.clear();
+    r.body = std::move(t.tfd);
+    r.body.resize(kHead + big);
     const uint32_t jl = static_cast<uint32_t>(js.size());
-    r.body.insert(r.body.end(), reinterpret_cast<const uint8_t *>(&jl), reinterpret_cast<const uint8_t *>(&jl) + 4);
-    r.body.insert(r.body.end(), js.begin(), js.end());
-    while (r.body.size() % 16)
-        r.body.push_back(' ');
-    r.body.insert(r.body.end(), data.begin(), data.end());
+    std::memcpy(r.body.data(), "XOTX", 4);
+    std::memcpy(r.body.data() + 4, &jl, 4);
+    std::memcpy(r.body.data() + 8, js.data(), js.size());
+    r.body.insert(r.body.end(), tail.begin(), tail.end());
     return r;
 }
 
@@ -2246,6 +2270,131 @@ std::wstring requestUri(const Pending &p) {
     return s;
 }
 
+// A response's bytes as WebView2 reads them: the very ones the worker made (SHCreateMemStream copied
+// them on the UI thread first, up to 768 MB). Read-only; any thread may read it.
+class BodyStream : public Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, Microsoft::WRL::ChainInterfaces<IStream, ISequentialStream>, Microsoft::WRL::FtmBase> {
+  public:
+    explicit BodyStream(std::shared_ptr<const std::vector<uint8_t>> body, uint64_t at = 0) : body_(std::move(body)), at_(at) {}
+    STDMETHODIMP Read(void *dst, ULONG want, ULONG *got) override {
+        if (!dst)
+            return STG_E_INVALIDPOINTER;
+        std::lock_guard lk(mu_);
+        const uint64_t left = body_->size() - std::min<uint64_t>(at_, body_->size());
+        const ULONG n = static_cast<ULONG>(std::min<uint64_t>(want, left));
+        if (n)
+            std::memcpy(dst, body_->data() + at_, n);
+        at_ += n;
+        if (got)
+            *got = n;
+        return n == want ? S_OK : S_FALSE;
+    }
+    STDMETHODIMP Seek(LARGE_INTEGER move, DWORD from, ULARGE_INTEGER *now) override {
+        std::lock_guard lk(mu_);
+        const int64_t base = from == STREAM_SEEK_SET ? 0 : from == STREAM_SEEK_CUR ? static_cast<int64_t>(at_) : static_cast<int64_t>(body_->size());
+        if (from > STREAM_SEEK_END || base + move.QuadPart < 0)
+            return STG_E_INVALIDFUNCTION;
+        at_ = static_cast<uint64_t>(base + move.QuadPart);
+        if (now)
+            now->QuadPart = at_;
+        return S_OK;
+    }
+    STDMETHODIMP CopyTo(IStream *to, ULARGE_INTEGER want, ULARGE_INTEGER *read, ULARGE_INTEGER *written) override {
+        if (!to)
+            return STG_E_INVALIDPOINTER;
+        std::lock_guard lk(mu_);
+        uint64_t left = std::min<uint64_t>(want.QuadPart, body_->size() - std::min<uint64_t>(at_, body_->size())), done = 0;
+        HRESULT hr = S_OK;
+        while (left && SUCCEEDED(hr)) {
+            ULONG n = 0;
+            hr = to->Write(body_->data() + at_, static_cast<ULONG>(std::min<uint64_t>(left, 1u << 30)), &n);
+            if (SUCCEEDED(hr) && !n)
+                hr = STG_E_MEDIUMFULL;
+            at_ += n;
+            done += n;
+            left -= n;
+        }
+        if (read)
+            read->QuadPart = done;
+        if (written)
+            written->QuadPart = done;
+        return hr;
+    }
+    STDMETHODIMP Stat(STATSTG *s, DWORD) override {
+        if (!s)
+            return STG_E_INVALIDPOINTER;
+        *s = {};
+        s->type = STGTY_STREAM;
+        s->cbSize.QuadPart = body_->size();
+        s->grfMode = STGM_READ;
+        return S_OK;
+    }
+    STDMETHODIMP Clone(IStream **out) override {
+        if (!out)
+            return STG_E_INVALIDPOINTER;
+        std::lock_guard lk(mu_);
+        auto c = Microsoft::WRL::Make<BodyStream>(body_, at_);
+        *out = c.Detach();
+        return *out ? S_OK : E_OUTOFMEMORY;
+    }
+    STDMETHODIMP Write(const void *, ULONG, ULONG *) override { return STG_E_ACCESSDENIED; }
+    STDMETHODIMP SetSize(ULARGE_INTEGER) override { return STG_E_ACCESSDENIED; }
+    STDMETHODIMP Commit(DWORD) override { return S_OK; }
+    STDMETHODIMP Revert() override { return S_OK; }
+    STDMETHODIMP LockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override { return STG_E_INVALIDFUNCTION; }
+    STDMETHODIMP UnlockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override { return STG_E_INVALIDFUNCTION; }
+
+  private:
+    std::shared_ptr<const std::vector<uint8_t>> body_;
+    uint64_t at_;
+    std::mutex mu_;
+};
+
+// A big answer handed to the page as shared memory (the page asks with a message, {shared, url}; its
+// answer is a "sharedbufferreceived" event, or a message when it failed). An https://xo.data answer goes
+// through WebView2's own pipe, 32 KB at a time: 167 MB of textures took 5.5 s that way.
+void postShared(double id, const std::wstring &url, Response r) {
+    if (!g_webview || !g_env)
+        return;
+    const auto refuse = [&](int status, const std::string &why) {
+        ujson::Value m = ujson::Value::object();
+        m.set("shared", id);
+        m.set("status", status);
+        m.set("error", why);
+        g_webview->PostWebMessageAsJson(toWide(m.dump()).c_str());
+    };
+    if (r.status != 200)
+        return refuse(r.status, std::string(r.body.begin(), r.body.end()));
+    if (r.body.size() > g_maxResponse && (g_testRefuseRoute.empty() || url.find(g_testRefuseRoute) != std::wstring::npos)) {
+        char b[160];
+        std::snprintf(b, sizeof b, "too big for the view (%.0f MB)", r.body.size() / 1048576.0);
+        rep::log("host", std::string("a response was refused: ") + b);
+        return refuse(507, b);
+    }
+    ComPtr<ICoreWebView2Environment12> env;
+    ComPtr<ICoreWebView2_17> view;
+    ComPtr<ICoreWebView2SharedBuffer> buf;
+    BYTE *to = nullptr;
+    if (r.body.empty() || FAILED(g_env.As(&env)) || FAILED(g_webview.As(&view)) || FAILED(env->CreateSharedBuffer(r.body.size(), &buf)) || FAILED(buf->get_Buffer(&to)) || !to)
+        return refuse(0, "no shared memory"); // (the page asks for it the other way)
+    // The bytes are copied in on a worker (some MB each: not on the window's own thread).
+    g_pool->submit([id, view, buf, to, body = std::make_shared<std::vector<uint8_t>>(std::move(r.body))] {
+        std::memcpy(to, body->data(), body->size());
+        const size_t n = body->size();
+        body->clear();
+        body->shrink_to_fit();
+        postToUi([id, n, view, buf] {
+            ujson::Value m = ujson::Value::object();
+            m.set("shared", id);
+            m.set("size", static_cast<double>(n)); // (the buffer itself is whole pages)
+            if (FAILED(view->PostSharedBufferToScript(buf.Get(), COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_WRITE, toWide(m.dump()).c_str()))) {
+                m.set("status", 0); // (the page asks for it the other way)
+                view->PostWebMessageAsJson(toWide(m.dump()).c_str());
+            }
+            buf->Close(); // (the page keeps its own hold on the memory until it lets go)
+        });
+    }, true);
+}
+
 void completeRequest(uint64_t token, Response r) {
     auto it = g_pending.find(token);
     if (it == g_pending.end())
@@ -2260,8 +2409,7 @@ void completeRequest(uint64_t token, Response r) {
         rep::log("host", std::string("a response was refused: ") + b);
         r = errorResponse(507, b);
     }
-    ComPtr<IStream> stream;
-    stream.Attach(SHCreateMemStream(r.body.empty() ? nullptr : r.body.data(), static_cast<UINT>(r.body.size())));
+    ComPtr<IStream> stream = Microsoft::WRL::Make<BodyStream>(std::make_shared<const std::vector<uint8_t>>(std::move(r.body)));
     std::wstring headers = L"Content-Type: " + toWide(r.contentType) + L"\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *";
     ComPtr<ICoreWebView2WebResourceResponse> resp;
     if (SUCCEEDED(g_env->CreateWebResourceResponse(stream.Get(), r.status, r.status == 200 ? L"OK" : L"Error", headers.c_str(), &resp)))
@@ -3718,11 +3866,35 @@ void handleCommand(double id, const std::string &cmd, const ujson::Value &args) 
     reply(id, false, {}, "unknown command: " + cmd);
 }
 
+// A part's description, shape, hulls and clips are small and hold up its showing: they do not wait
+// behind the textures asked for before them (a build asks for some 100, MBs each).
+bool quickRoute(const std::wstring &u) {
+    for (const wchar_t *r : {L"https://xo.data/model?", L"https://xo.data/geo?", L"https://xo.data/raw?", L"https://xo.data/anim?"})
+        if (u.rfind(r, 0) == 0)
+            return true;
+    return false;
+}
+
 void onWebMessage(const std::string &text) {
     ujson::Value msg;
     try {
         msg = ujson::Value::parse(text);
     } catch (...) {
+        return;
+    }
+    if (const double shared = msg["shared"].num(0); shared > 0) {
+        const std::wstring u = L"https://xo.data" + toWide(msg["url"].str());
+        g_pool->submit([shared, u] {
+            Response r;
+            try {
+                r = serveData(u);
+            } catch (const std::exception &e) {
+                r = errorResponse(500, e.what());
+            } catch (...) {
+                r = errorResponse(500, "internal error");
+            }
+            postToUi([shared, u, r = std::move(r)]() mutable { postShared(shared, u, std::move(r)); });
+        }, quickRoute(u));
         return;
     }
     const double id = msg["id"].num(0);
@@ -3799,7 +3971,7 @@ HRESULT onControllerCreated(HRESULT result, ICoreWebView2Controller *controller)
                     r = errorResponse(500, "internal error");
                 }
                 postToUi([token, r = std::move(r)]() mutable { completeRequest(token, std::move(r)); });
-            });
+            }, quickRoute(u));
             return S_OK;
         }).Get(),
         nullptr);

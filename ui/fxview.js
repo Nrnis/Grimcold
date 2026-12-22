@@ -233,10 +233,8 @@ class Draw {
     if (!haze && e.heatRamp && L.remap) // (a smooth mask: a quarter of its 4096 is plenty for its cells)
       need.push(fx.texture(L.remap, 'gloss', 1024).then((t) => { if (t && !this.gone) { u.remap.value = t; u.hasRemap.value = 1; } return !!t; }));
     if (e.heatRamp && L.ramp && (!this.add || this.rampOnly)) {
-      const ramp = fx.texture(L.ramp, 'albedo').then((t) => {
+      const ramp = fx.texture(L.ramp, 'albedo', 0, true).then((t) => { // (held at its ends: they are its coldest and hottest)
         if (!t || this.gone) return !!t;
-        t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping; // (the ramp's ends are its coldest and hottest)
-        t.needsUpdate = true;
         u.ramp.value = t; u.hasRamp.value = 1;
         return true;
       });
@@ -410,12 +408,12 @@ export class FxView {
     return this.durations?.get(p) || 0;
   }
 
-  texture(name, role, max = 0) {
+  texture(name, role, max = 0, clamp = false) {
     if (!name) return Promise.resolve(null);
     const base = name.replace(/\.dds$/i, ''); // (some effects name theirs with the extension the artist's file had)
-    const key = base + '|' + role + '|' + max;
+    const key = base + '|' + role + '|' + max + (clamp ? '|clamp' : '');
     if (!this.textures.has(key)) {
-      const entry = this.v.acquireTexture(base, role, max); // (held for good: a few small textures)
+      const entry = this.v.acquireTexture(base, role, max, clamp); // (held for good: a few small textures)
       this.textures.set(key, entry.promise.then((t) => t.tex, () => null));
     }
     return this.textures.get(key);

@@ -56,7 +56,8 @@ struct Texture {
     TextureInfo info;
     std::vector<uint8_t> tfh, tfd;
     bool hasTfd = false;
-    uint64_t tfdOffset = 0; // where tfd[0] sits in the .tfd (loadTextureLevels reads only a range)
+    uint64_t tfdOffset = 0; // where tfd[tfdFront] sits in the .tfd (loadTextureLevels reads only a range)
+    size_t tfdFront = 0;    // bytes kept free at the start of tfd
     // Largest level whose data is present (1+ when the .tfd is missing).
     int firstLevel() const;
     bool levelData(int level, const uint8_t *&p, size_t &n, int layer = 0) const;
@@ -72,7 +73,8 @@ bool loadTextureHeader(const GameData &gd, std::string_view base, Texture &t, st
 std::shared_ptr<const Texture> textureHeader(const GameData &gd, std::string_view base, std::string *err);
 // After loadTextureHeader: of the .tfd only what levels [from, to] need (a 512 px view of a 4096 px
 // texture skips the big levels' chunks). A missing .tfd leaves those levels unavailable.
-bool loadTextureLevels(const GameData &gd, Texture &t, int from, int to, std::string *err);
+// front: bytes kept free at the start of t.tfd (an answer's head goes there: the pixels are not copied).
+bool loadTextureLevels(const GameData &gd, Texture &t, int from, int to, std::string *err, size_t front = 0);
 
 // Decodes block/pixel data of one level to RGBA8 (row-major, top row first).
 bool decodePixels(PixelFormat fmt, const uint8_t *data, size_t size, uint32_t w, uint32_t h, std::vector<uint8_t> &rgba,

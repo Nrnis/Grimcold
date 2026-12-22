@@ -27,6 +27,7 @@ import { grassLook, treeLook, setWind, stepWind } from './foliage.js';
 import { MapLights } from './maplights.js';
 import { TURN_ANGLE } from './shadows.js';
 import { noteShaders, builders } from './warmup.js';
+import { bigBuf, letGo, dropPixels } from './shared.js';
 
 const DATA = 'https://xo.data';
 const enc = encodeURIComponent;
@@ -756,9 +757,8 @@ export class MapView {
     // stayed wherever it was, perhaps under the ground)
     this.pendingCam = camBefore || 'start';
     if (this.active) this.modeChanged('map');
-    this.v.prepare(this.waterGroup); // (its shaders built while the rest comes in: under the map's fog, set just now)
+    const jobs = [this.showBuilt(this.waterGroup, 'water')]; // (under the map's fog, set just now)
     this.onChange();
-    const jobs = [];
     if (t) jobs.push(this.loadTerrain(token).catch((e) => {
       if (token !== this.token) return;
       this.loading.errors.push(`terrain: ${e.message}`);
@@ -775,7 +775,8 @@ export class MapView {
     part('decals', this.loadDecals(token));
     // big things first: what has the most placements is the most of the view
     const order = [...this.models].sort((a, b) => b.n - a.n);
-    jobs.push(inPool(order, 6, (rec) => this.loadModel(rec, token)));
+    const building = []; // (models read, their shaders being built: they hold up no other model's reading)
+    jobs.push(inPool(order, 6, (rec) => this.loadModel(rec, token, building)).then(() => Promise.all(building)));
     Promise.all(jobs).then(() => {
       if (token !== this.token) return;
       if (this.viewAuto) this.setViewDistance(this.autoViewDistance(), true); // (now with the models' sizes)
@@ -913,7 +914,7 @@ export class MapView {
     };
   }
 
-  async loadModel(rec, token) {
+  async loadModel(rec, token, building) {
     if (token !== this.token) return; // (another map was opened: the rest of this one's pool drains without asking the host)
     try {
       const { info, entry } = await this.getModel(rec.path, rec.skin, -1); // (with its geometry: one request)
@@ -962,6 +963,7 @@ export class MapView {
           lod.attr.setUsage(THREE.DynamicDrawUsage);
         }
         const mesh = new THREE.InstancedMesh(p.geometry, mat, 0);
+        mesh.visible = false; // (until its shaders are built, bucket(): even with nothing placed yet a frame would wait for them)
         mesh.instanceMatrix = lod.attr; // (every piece of a LOD shares its placements)
         mesh.boundingSphere = lod.sphere; // (culled per placement in bucket(); as a whole by the sphere around them, per shadow cascade too)
         mesh.matrixAutoUpdate = false;
@@ -981,7 +983,23 @@ export class MapView {
         const mi = info.materials[parseInt(key, 10)] || {};
         if ((mi.guid || '').startsWith('06bc377b')) treeLook(mat, mi, { min: a, max: b });
       }
-      // (shown once its shaders are built, side by side with the other models': no frame waits on one)
+      building.push(this.showModel(rec, token));
+    } catch (e) {
+      this.modelFailed(rec, token, e);
+    }
+  }
+
+  modelFailed(rec, token, e) {
+    if (token !== this.token) return;
+    this.loading.done++;
+    this.loading.failed++;
+    this.loading.errors.push(`${rec.path}: ${e.message}`);
+    this.onChange();
+  }
+
+  // Shown once its shaders are built, side by side with the other models': no frame waits on one.
+  async showModel(rec, token) {
+    try {
       await this.v.prepare(rec.lods.flatMap((l) => l.meshes));
       if (token !== this.token) return;
       rec.ready = true;
@@ -1001,11 +1019,7 @@ export class MapView {
         this.lights?.changed(); // (the lamps' shadows too)
       });
     } catch (e) {
-      if (token !== this.token) return;
-      this.loading.done++;
-      this.loading.failed++;
-      this.loading.errors.push(`${rec.path}: ${e.message}`);
-      this.onChange();
+      this.modelFailed(rec, token, e);
     }
   }
 
@@ -1076,7 +1090,7 @@ export class MapView {
     }
     this.root.add(group);
     this.terrainGroup = group;
-    this.v.prepare(group); // (its shader built while the rest comes in)
+    const shown = this.showBuilt(group, 'terrain');
     this.water?.bake((x, z) => this.heightAt(x, z), step); // (how deep the water is over the ground)
     this.loading.terrain = false;
     // the camera may have started under the ground before the heights were in
@@ -1087,7 +1101,18 @@ export class MapView {
     this.lights?.changed();
     this.onChange();
     this.loadTerrainLight(token);
-    await Promise.all([this.loadGround(token), this.loadSplat(token)]);
+    await Promise.all([this.loadGround(token), this.loadSplat(token), shown]);
+  }
+
+  // A part of the map (its land, water, decals) shows, if it is switched on, once its shaders are built
+  // beside the rest coming in: a frame that drew it before would hold everything up until they are.
+  async showBuilt(group, key) {
+    group.userData.building = true;
+    group.visible = false;
+    await Promise.race([this.v.prepare(group), new Promise((res) => setTimeout(res, 15000))]);
+    group.userData.building = false;
+    group.visible = this.show[key];
+    this.v.shadowDirty = this.v.dirty = true;
   }
 
   // (asked for once both the terrain and the sky are in)
@@ -1218,12 +1243,13 @@ export class MapView {
 
   // One surface texture as the game has it (/tex: its blocks, levels from the largest up to max).
   async surfaceTexture(base, role, max) {
-    return parseXotx(await (await fetchOk(`${DATA}/tex?base=${enc(base)}&max=${max}${role === 'normal' ? '&layout=1' : ''}`)).arrayBuffer());
+    const buf = await bigBuf(`${DATA}/tex?base=${enc(base)}&max=${max}${role === 'normal' ? '&layout=1' : ''}`);
+    return { ...parseXotx(buf), buf };
   }
 
   // The detail sets' mix: its noise texture (two channels; red is the one used), decoded.
   async surfaceNoise(base) {
-    const img = parseXorg(await (await fetchOk(`${DATA}/rgba?base=${enc(base)}`)).arrayBuffer());
+    const img = parseXorg(await bigBuf(`${DATA}/rgba?base=${enc(base)}`));
     const t = new THREE.DataTexture(img.data, img.w, img.h);
     t.wrapS = t.wrapT = THREE.RepeatWrapping;
     t.minFilter = THREE.LinearMipmapLinearFilter;
@@ -1284,12 +1310,14 @@ export class MapView {
     tex.magFilter = THREE.LinearFilter;
     tex.anisotropy = aniso;
     tex.needsUpdate = true;
+    dropPixels(tex); // (a role's array is some 90 MB)
+    for (const h of heads) if (h) { letGo(h.buf); h.buf = h.mipmaps = null; } // (copied into it)
     return { tex, drop, info: { size, compressed: blocks } };
   }
 
   // One surface texture as S x S RGBA, as stored (smaller ones repeat their pixels).
   async surfacePixels(base, S) {
-    const img = parseXorg(await (await fetchOk(`${DATA}/rgba?base=${enc(base)}&max=${S}`)).arrayBuffer());
+    const img = parseXorg(await bigBuf(`${DATA}/rgba?base=${enc(base)}&max=${S}`));
     if (img.w === S && img.h === S) return img.data;
     const out = new Uint8Array(S * S * 4);
     for (let y = 0; y < S; y++) {
@@ -1429,11 +1457,12 @@ export class MapView {
   // ---- options ----
   setShow(key, on) {
     this.show[key] = on;
-    if (key === 'terrain' && this.terrainGroup) this.terrainGroup.visible = on;
+    const switched = (g) => { if (g && !g.userData.building) g.visible = on; }; // (else showBuilt() does)
+    if (key === 'terrain') switched(this.terrainGroup);
     if (key === 'terrain') this.syncDecals(); // (decals on the ground: not left hanging in the air)
-    if (key === 'water' && this.waterGroup) this.waterGroup.visible = on;
+    if (key === 'water') switched(this.waterGroup);
     if (key === 'spawns' && this.spawnGroup) this.spawnGroup.visible = on;
-    if (key === 'decals' && this.decals) this.decals.group.visible = on;
+    if (key === 'decals') switched(this.decals?.group);
     if (key === 'lights') this.lights?.setShown(on);
     if (key === 'sky') this.applySky();
     if (key === 'layers') this.v.setOption('layers', on); // (the props' further texture sets: to compare with their first alone)
@@ -1667,7 +1696,7 @@ export class MapView {
       const token = this.token;
       this.dustMask?.tex?.dispose();
       this.dustMask = { path, tex: null };
-      fetchOk(`${DATA}/rgba?base=${enc(path)}&max=1024`).then((r) => r.arrayBuffer()).then((buf) => {
+      bigBuf(`${DATA}/rgba?base=${enc(path)}&max=1024`).then((buf) => {
         if (token !== this.token || this.dustMask?.path !== path) return;
         const img = parseXorg(buf);
         const t = new THREE.DataTexture(img.data, img.w, img.h);
@@ -1947,10 +1976,11 @@ export class MapView {
     }
     this.decals = { group, textures, count, split };
     this.root.add(group);
-    this.v.prepare(group); // (their shaders built while their textures come: they stand in till then)
+    const shown = this.showBuilt(group, 'decals'); // (while their textures come: stand-ins till then)
     this.syncDecals();
     if (head.warnings?.length) this.loading.errors.push(...head.warnings.slice(0, 3).map((w) => `decals: ${w}`));
     this.v.dirty = true;
+    await shown;
   }
 
   // A decal's pieces on objects show only while their object does: not hidden (H), its kind (props,
